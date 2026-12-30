@@ -921,7 +921,7 @@ int sqlite3PCacheIsDirty(PCache *pCache){
 }
 #endif
 
-#if defined(SQLITE_CHECK_PAGES) || defined(SQLITE_DEBUG)
+#if defined(SQLITE_CHECK_PAGES) || defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_NATIVE_BRANCH)
 /*
 ** For all dirty pages currently in the cache, invoke the specified
 ** callback. This is only used if the SQLITE_CHECK_PAGES macro is

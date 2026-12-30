@@ -2062,7 +2062,7 @@ static void recoverLostAndFound2Init(sqlite3_recover *p){
       "SELECT NULL, ii FROM seq", p->laf.nPg
   );
   pLaf->pMaxField = recoverPreparePrintf(p, p->dbOut,
-      "SELECT max(field)+1 FROM sqlite_dbdata('getpage') WHERE pgno = ?"
+      "SELECT max(field)+1 FROM sqlite_dbdata('getpage()') WHERE pgno = ?"
   );
 }
 
@@ -2190,6 +2190,64 @@ static int recoverGetVarint(const u8 *a, i64 *pVal){
   return 9;
 }
 
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+/*
+** Return true if a[] looks like a native b-tree page with n usable bytes.
+** Check stride-packed cells and their deltas on leaves. On interior pages,
+** the saved slotted-page free-space budget identifies the usable size.
+*/
+static int recoverIsNativePage(const u8 *a, int n){
+  int nCell = recoverGetU16(&a[3]);
+  int iTop = recoverGetU16(&a[5]);
+  int i;
+  if( nCell<16 || a[7] ) return 0;
+
+  if( a[0]==0x1d ){
+    int w;
+    i64 iBase = 0;
+    u32 iPrev = 0;
+    if( recoverGetU16(&a[1]) || iTop<8+2*nCell || iTop>n ) return 0;
+    w = (n-iTop)/nCell;
+    if( w<12 || w*nCell!=n-iTop ) return 0;
+    for(i=0; i<nCell; i++){
+      const u8 *pCell = &a[n-w*(i+1)];
+      const u8 *pDelta = &a[8+2*i];
+      u32 delta = pDelta[0] | (pDelta[1]<<8);
+      i64 nPayload, iKey;
+      int nByte = recoverGetVarint(pCell, &nPayload);
+      if( nByte>3 || nPayload<=0 ) return 0;
+      nByte += recoverGetVarint(pCell+nByte, &iKey);
+      if( nPayload!=w-nByte ) return 0;
+      if( i==0 ){
+        iBase = iKey;
+      }else if( delta<=iPrev || iKey<iBase ){
+        return 0;
+      }
+      if( (sqlite3_uint64)iKey-(sqlite3_uint64)iBase!=delta ) return 0;
+      iPrev = delta;
+    }
+  }else{
+    int w = a[0]==0x15 ? 4 : 8;
+    int nGuess = 12 + recoverGetU16(&a[1]) + 6*nCell;
+    if( iTop!=12+w*nCell || iTop+4*nCell>n ) return 0;
+    for(i=0; i<nCell; i++){
+      const u8 *pKey = &a[12+w*i];
+      if( pKey[w-1]&0x80 ){
+        nGuess += 9;
+      }else{
+        sqlite3_uint64 v = 0;
+        int j, k;
+        for(j=w-1; j>=0; j--) v = (v<<8) | pKey[j];
+        for(k=1; k<8 && v>127; k++) v >>= 7;
+        nGuess += k+(v>127);
+      }
+    }
+    if( nGuess!=n ) return 0;
+  }
+  return 1;
+}
+#endif
+
 /*
 ** The second argument points to a buffer n bytes in size. If this buffer
 ** or a prefix thereof appears to contain a well-formed SQLite b-tree page, 
@@ -2208,6 +2266,11 @@ static int recoverIsValidPage(u8 *aTmp, const u8 *a, int n){
   int ii = 0;
 
   eType = (int)a[0];
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( eType==0x1d || eType==0x15 || eType==0x25 ){
+    return recoverIsNativePage(a, n);
+  }
+#endif
   if( eType!=0x02 && eType!=0x05 && eType!=0x0A && eType!=0x0D ) return 0;
 
   iFree = (int)recoverGetU16(&a[1]);
@@ -2509,6 +2572,10 @@ static int recoverVfsRead(sqlite3_file *pFd, void *aBuf, int nByte, i64 iOff){
       if( p->pPage1Cache ){
         p->pPage1Disk = &p->pPage1Cache[nByte];
         memcpy(p->pPage1Disk, aBuf, nByte);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+        /* Match SQLITE_FILE_HEADER in the native b-tree build. */
+        memcpy(aHdr, "SIMD leaves v02", 16);
+#endif
         aHdr[18] = a[18];
         aHdr[19] = a[19];
         recoverPutU32(&aHdr[28], dbsz);

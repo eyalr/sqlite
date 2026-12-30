@@ -132,7 +132,7 @@ i64 sqlite3PcachePageRefcount(PgHdr*);
 /* Return the total number of pages stored in the cache */
 int sqlite3PcachePagecount(PCache*);
 
-#if defined(SQLITE_CHECK_PAGES) || defined(SQLITE_DEBUG)
+#if defined(SQLITE_CHECK_PAGES) || defined(SQLITE_DEBUG) || defined(SQLITE_ENABLE_NATIVE_BRANCH)
 /* Iterate through all dirty pages currently stored in the cache. This
 ** interface is only available if SQLITE_CHECK_PAGES is defined when the 
 ** library is built.

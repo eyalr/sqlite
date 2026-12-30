@@ -108,6 +108,10 @@ struct DbdataCursor {
   int nPage;                      /* Size of aPage[] in bytes */
   int nCell;                      /* Number of cells on aPage[] */
   int iCell;                      /* Current cell number */
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  int nNativeStride;              /* Cell size on a fixed-stride leaf */
+  int nNativeReserve;             /* Reserved bytes in raw page blobs */
+#endif
   int bOnePage;                   /* True to stop after one page */
   int szDb;
   sqlite3_int64 iRowid;
@@ -327,6 +331,9 @@ static void dbdataResetCursor(DbdataCursor *pCsr){
   pCsr->pStmt = 0;
   pCsr->iPgno = 1;
   pCsr->iCell = 0;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  pCsr->nNativeReserve = 0;
+#endif
   pCsr->iField = 0;
   pCsr->bOnePage = 0;
   sqlite3_free(pCsr->aPage);
@@ -609,16 +616,44 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
         pCsr->iPgno++;
       }
 
+      iOff = (pCsr->iPgno==1 ? 100 : 0);
       assert( iOff+3+2<=pCsr->nPage );
       pCsr->iCell = pTab->bPtr ? -2 : 0;
       pCsr->nCell = get_uint16(&pCsr->aPage[iOff+3]);
       if( pCsr->nCell>DBDATA_MX_CELL(pCsr->nPage) ){
         pCsr->nCell = DBDATA_MX_CELL(pCsr->nPage);
       }
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+      pCsr->nNativeStride = 0;
+      if( iOff==0 ){
+        u8 *a = pCsr->aPage;
+        int n = get_uint16(&a[3]);
+        int nUsable = pCsr->nPage - pCsr->nNativeReserve;
+        int iTop = get_uint16(&a[5]);
+        if( a[0]==0x1d ){
+          if( n>=16 && iTop>=8+2*n && iTop<=nUsable
+           && (nUsable-iTop)%n==0 && (nUsable-iTop)/n>=12
+          ){
+            pCsr->nNativeStride = (nUsable-iTop)/n;
+          }else{
+            pCsr->nCell = 0;
+          }
+        }else if( a[0]==0x15 || a[0]==0x25 ){
+          int w = a[0]==0x15 ? 4 : 8;
+          if( n<16 || iTop!=12+w*n || iTop+4*n>nUsable ){
+            pCsr->iCell = pCsr->nCell;
+          }
+        }
+      }
+#endif
     }
 
     if( pTab->bPtr ){
-      if( pCsr->aPage[iOff]!=0x02 && pCsr->aPage[iOff]!=0x05 ){
+      if( pCsr->aPage[iOff]!=0x02 && pCsr->aPage[iOff]!=0x05
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+       && (iOff!=0 || (pCsr->aPage[0]!=0x15 && pCsr->aPage[0]!=0x25))
+#endif
+      ){
         pCsr->iCell = pCsr->nCell;
       }
       pCsr->iCell++;
@@ -648,6 +683,11 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
             break;
           case 0x0a:
             break;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+          case 0x1d:
+            if( pCsr->nNativeStride==0 ) pCsr->iCell = pCsr->nCell;
+            /* fall through */
+#endif
           case 0x0d:
             bHasRowid = 1;
             break;
@@ -660,31 +700,50 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
         if( pCsr->iCell>=pCsr->nCell ){
           bNextPage = 1;
         }else{
-          int iCellPtr = iOff + 8 + nPointer + pCsr->iCell*2;
-  
-          if( iCellPtr>pCsr->nPage ){
-            bNextPage = 1;
-          }else{
-            iOff = get_uint16(&pCsr->aPage[iCellPtr]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+          if( pCsr->nNativeStride ){
+            int nStride = pCsr->nNativeStride;
+            int nLen;
+            iOff = pCsr->nPage - pCsr->nNativeReserve
+                 - (pCsr->iCell+1)*nStride;
+            nLen = dbdataGetVarintU32(&pCsr->aPage[iOff], &nPayload);
+            if( nLen>3 || nPayload<=0 || nPayload+nLen
+                +dbdataGetVarint(&pCsr->aPage[iOff+nLen], &pCsr->iIntkey)
+                 !=nStride
+            ){
+              pCsr->iCell++;
+              continue;
+            }
+            iOff += nStride-(int)nPayload;
+          }else
+#endif
+          {
+            int iCellPtr = iOff + 8 + nPointer + pCsr->iCell*2;
+
+            if( iCellPtr>pCsr->nPage ){
+              bNextPage = 1;
+            }else{
+              iOff = get_uint16(&pCsr->aPage[iCellPtr]);
+            }
+
+            /* For an interior node cell, skip past the child-page number */
+            iOff += nPointer;
+
+            /* Load the "byte of payload including overflow" field */
+            if( bNextPage || iOff>pCsr->nPage || iOff<=iCellPtr ){
+              bNextPage = 1;
+            }else{
+              iOff += dbdataGetVarintU32(&pCsr->aPage[iOff], &nPayload);
+              if( nPayload>0x7fffff00 ) nPayload &= 0x3fff;
+              if( nPayload==0 ) nPayload = 1;
+            }
+
+            /* If this is a leaf intkey cell, load the rowid */
+            if( bHasRowid && !bNextPage && iOff<pCsr->nPage ){
+              iOff += dbdataGetVarint(&pCsr->aPage[iOff], &pCsr->iIntkey);
+            }
           }
-    
-          /* For an interior node cell, skip past the child-page number */
-          iOff += nPointer;
-    
-          /* Load the "byte of payload including overflow" field */
-          if( bNextPage || iOff>pCsr->nPage || iOff<=iCellPtr ){
-            bNextPage = 1;
-          }else{
-            iOff += dbdataGetVarintU32(&pCsr->aPage[iOff], &nPayload);
-            if( nPayload>0x7fffff00 ) nPayload &= 0x3fff;
-            if( nPayload==0 ) nPayload = 1;
-          }
-    
-          /* If this is a leaf intkey cell, load the rowid */
-          if( bHasRowid && !bNextPage && iOff<pCsr->nPage ){
-            iOff += dbdataGetVarint(&pCsr->aPage[iOff], &pCsr->iIntkey);
-          }
-    
+
           /* Figure out how much data to read from the local page */
           U = pCsr->nPage;
           if( bHasRowid ){
@@ -861,6 +920,9 @@ static int dbdataGetEncoding(DbdataCursor *pCsr){
   rc = dbdataLoadPage(pCsr, 1, &aPg1, &nPg1);
   if( rc==SQLITE_OK && nPg1>=(56+4) ){
     pCsr->enc = get_uint32(&aPg1[56]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    pCsr->nNativeReserve = aPg1[20];
+#endif
   }
   sqlite3_free(aPg1);
   return rc;
@@ -923,6 +985,10 @@ static int dbdataFilter(
   ** field on page 1. */
   if( rc==SQLITE_OK ){
     rc = dbdataGetEncoding(pCsr);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    /* Recovery's page function already removes reserved bytes. */
+    if( dbdataIsFunction(zSchema) ) pCsr->nNativeReserve = 0;
+#endif
   }
 
   if( rc!=SQLITE_OK ){
@@ -954,6 +1020,10 @@ static int dbdataColumn(
         int iOff = pCsr->iPgno==1 ? 100 : 0;
         if( pCsr->iCell<0 ){
           iOff += 8;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+        }else if( iOff==0 && (pCsr->aPage[0]==0x15 || pCsr->aPage[0]==0x25) ){
+          iOff = get_uint16(&pCsr->aPage[5]) + 4*pCsr->iCell;
+#endif
         }else{
           iOff += 12 + pCsr->iCell*2;
           if( iOff>pCsr->nPage ) return SQLITE_OK;

@@ -7424,6 +7424,11 @@ void *sqlite3PagerGetData(DbPage *pPg){
 void *sqlite3PagerGetExtra(DbPage *pPg){
   return pPg->pExtra;
 }
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+void sqlite3PagerVisitDirty(Pager *p, void (*visit)(DbPage*)){
+  sqlite3PcacheIterateDirty(p->pPCache,visit);
+}
+#endif
 
 /*
 ** Get/set the locking-mode for this pager. Parameter eMode must be one

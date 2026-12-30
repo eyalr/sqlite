@@ -1190,10 +1190,18 @@ static int ptrmapGet(BtShared *pBt, Pgno key, u8 *pEType, Pgno *pPgno){
 **
 ** This routine works only for pages that do not contain overflow cells.
 */
-#define findCell(P,I) \
+#define findSlottedCell(P,I) \
   ((P)->aData + ((P)->maskPage & get2byteAligned(&(P)->aCellIdx[2*(I)])))
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+# define nlDataOfst(P) ((P)->search.aDataOfst)
+# define nlOffset(P,I) ((P)->nlFirst - (I)*(P)->nlStride)
+# define findCell(P,I) ((P)->nlStride ? (P)->aData+nlOffset(P,I) : findSlottedCell(P,I))
+#else
+# define nlDataOfst(P) ((P)->aDataOfst)
+# define findCell(P,I) findSlottedCell(P,I)
+#endif
 #define findCellPastPtr(P,I) \
-  ((P)->aDataOfst + ((P)->maskPage & get2byteAligned(&(P)->aCellIdx[2*(I)])))
+  (nlDataOfst(P) + ((P)->maskPage & get2byteAligned(&(P)->aCellIdx[2*(I)])))
 
 
 /*
@@ -1415,7 +1423,27 @@ static void btreeParseCell(
   int iCell,              /* The cell index.  First cell is 0 */
   CellInfo *pInfo         /* Fill in this structure */
 ){
-  pPage->xParseCell(pPage, findCell(pPage, iCell), pInfo);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nlStride ){
+    u8 *z = pPage->aData + nlOffset(pPage,iCell);
+    int len = z[0];
+    /* A local, single-byte payload length and the known cell width
+    ** locate the payload without decoding the rowid varint again. */
+    if( len<128 && len+2<=pPage->nlStride && len+10>=pPage->nlStride ){
+      const u8 *slot = pPage->aCellIdx + 2*iCell;
+      unsigned d = slot[0] | ((unsigned)slot[1]<<8);
+      pInfo->nKey = (i64)((u64)pPage->search.nlBase + d);
+      pInfo->nSize = pPage->nlStride;
+      pInfo->nLocal = (u16)len;
+      pInfo->nPayload = (u32)len;
+      pInfo->pPayload = z + (pPage->nlStride-len);
+      return;
+    }
+    pPage->xParseCell(pPage,z,pInfo);
+    return;
+  }
+#endif
+  pPage->xParseCell(pPage, findSlottedCell(pPage, iCell), pInfo);
 }
 
 /*
@@ -2052,6 +2080,517 @@ static int freeSpace(MemPage *pPage, int iStart, int iSize){
 **         PTF_ZERODATA | PTF_LEAF                  (0x0a, 10)
 **         PTF_LEAFDATA | PTF_INTKEY | PTF_LEAF     (0x0d, 13)
 */
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+#include <stdint.h>
+/* pcache clears only eight extra bytes. Keep pgno in that region. */
+typedef char NbPgnoFits[(offsetof(MemPage,pgno)+sizeof(Pgno)<=8) ? 1 : -1];
+/*
+** Private format for rowid interior pages. 0x15 = int32_t, 0x25 = i64.
+** All n separators occur once. Logical 16,33,... come first, followed
+** by the runs between them. Children remain in logical order. Child n
+** occupies bytes 8..11, as on an ordinary interior page.
+*/
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+# include <immintrin.h>
+# define NB_X86 1
+#endif
+#ifdef SQLITE_BRANCH_TRIAL
+/* Test-only, set once per library in a single-threaded harness.
+** 0 ordinary pages, 1 scalar, 2 best available, 3 SSE2 leaves,
+** 4 AVX2 with eager parent rewrites and direct append. */
+static int nbMode = 2;
+SQLITE_API void sqlite3_branch_mode(int i){ if( i>=0 && i<=4 ) nbMode = i; }
+#else
+# define nbMode 2
+#endif
+#ifdef SQLITE_BRANCH_COUNT
+static u64 nbCounts[8];
+# define NB_INC(x) nbCounts[x]++
+SQLITE_API void sqlite3_branch_stats(sqlite3_uint64 *p, int reset){
+  if( p ) memcpy(p,nbCounts,sizeof(nbCounts));
+  if( reset ) memset(nbCounts,0,sizeof(nbCounts));
+}
+#else
+# define NB_INC(x) ((void)0)
+#endif
+
+static int nbOffset(int i,int n){
+  int g = i/17;
+  return i%17==16 ? g : n/17+i-g;
+}
+static u8 *nbChild(MemPage *p,int i){
+  return p->aData + 12 + p->nbWidth*p->nCell + 4*i;
+}
+static u8 *nbCell(MemPage *p,int i){
+  return p->nbWidth ? nbChild(p,i) : findCell(p,i);
+}
+/* The private key column is little endian, child pointers big endian. */
+static i64 nbLoad(const u8 *z,int w){
+  if( SQLITE_BYTEORDER==1234 ){
+    if( w==4 ){ int32_t x; memcpy(&x,z,4); return x; }
+    else{ i64 x; memcpy(&x,z,8); return x; }
+  }else{
+    u64 x = 0;
+    int j = w;
+    while( j ) x = (x<<8) | z[--j];
+    return w==4 ? (i64)(int32_t)x : (i64)x;
+  }
+}
+static i64 nbAt(MemPage *p,int i){
+  return nbLoad(p->aData+12 + p->nbWidth*nbOffset(i,p->nCell),p->nbWidth);
+}
+
+/* Write only after restructuring a table. The ordinary divider cells
+** are balance scratch. Failure to fit keeps the original encoding. */
+static SQLITE_NOINLINE void nbStore(MemPage *p){
+  int i, n = p->nCell, end = p->pBt->usableSize, w = 4;
+  int room = end-12;
+  u8 *a = p->aData, *z;
+  i64 prev = 0;
+  if( !nbMode || p->nbWidth || p->leaf || !p->intKey || !p->isInit
+   || p->pgno==1 || p->nOverflow || n<16 || ISAUTOVACUUM(p->pBt)
+   || a[0]!=5 || 12+8*n>end || !(p->pDbPage->flags & PGHDR_WRITEABLE)
+  ) return;
+  /* Sorted extrema determine the physical width. Guard every read,
+  ** including the short varint at the end of the last cell. */
+  /* Packing is optional. A failed allocation leaves all slotted
+  ** bytes intact. Only nbStore can skip this scratch allocation. */
+  sqlite3BeginBenignMalloc();
+  z = sqlite3Malloc(p->pBt->pageSize);
+  sqlite3EndBenignMalloc();
+  if( !z ) return;
+  for(i=-2; i<n; i++){
+    int j = i==-2 ? 0 : i==-1 ? n-1 : i;
+    int off = get2byteAligned(a+12+2*j);
+    int k, at;
+    i64 key;
+    u64 u;
+    if( off<12+2*n || off+5>end ) goto done;
+    for(k=0; k<8 && off+4+k<end && (a[off+4+k]&128); k++){}
+    if( off+4+k>=end ) goto done;
+    sqlite3GetVarint(a+off+4,&u);
+    key = (i64)u;
+    if( i<0 ){
+      if( key!=(i64)(int32_t)key ) w = 8;
+      if( 12+n*(w+4)>end ) goto done;
+      continue;
+    }
+    if( (i && key<=prev) || (w==4 && key!=(i64)(int32_t)key) ) goto done;
+    room -= 7+k;
+    if( room<0 ) goto done;
+    prev = key;
+    at = 12 + w*nbOffset(i,n);
+    for(k=0; k<w; k++){ z[at+k] = (u8)u; u >>= 8; }
+    memcpy(z+12+w*n+4*i,a+off,4);
+  }
+  memcpy(z,a,12);
+  z[0] = w==4 ? 0x15 : 0x25;
+  put2byte(z+1,room);
+  z[7] = 0;
+  put2byte(z+5,12+w*n);
+  memset(z+12+(w+4)*n,0,end-(12+(w+4)*n));
+  memcpy(a,z,end);
+  p->nbWidth = (u8)w;
+  p->nFree = room;
+  NB_INC(4+(w==8));
+done:
+  sqlite3_free(z);
+}
+
+/* A burst of general splits or merges can revisit one parent hundreds
+** of times. Leave its divider cells writable until commit. A spilled
+** slotted page stays valid and needs no extra write or read-time fixup. */
+static void nbStage(MemPage *p,int quick){
+  if( !nbMode || p->nbWidth || p->nCell<16 || p->pgno==1
+   || ISAUTOVACUUM(p->pBt) ) return;
+  if( nbMode==4 || (quick && p->nCell==16) ){
+    nbStore(p);
+  }else{
+    p->nbPending = 1;
+    p->pBt->nbChanged = 1;
+  }
+}
+static void nbFinish(DbPage *page){
+  MemPage *p = (MemPage*)sqlite3PagerGetExtra(page);
+  if( p->isInit && p->nbPending && !(page->flags&PGHDR_DONT_WRITE)
+   && p->pDbPage==page && p->aData==page->pData && p->pgno==page->pgno ){
+    p->nbPending = 0;
+    nbStore(p);
+  }
+}
+
+/* Monotone growth adds one separator. Move the child column to make
+** space, inserting the key at the front of its group every 17th time.
+** Track a separate slotted-byte budget so any later general balance
+** can always reconstruct the scratch cells in one page. */
+static int nbAppend(MemPage *p,const u8 *v,int bytes,Pgno child){
+  int n = p->nCell, w = p->nbWidth;
+  int off = 12+w*nbOffset(n,n+1);
+  u8 *a = p->aData;
+  int i;
+  u64 k;
+  if( p->nFree<6+bytes || 12+(n+1)*(w+4)>(int)p->pBt->usableSize ){
+    return 0;
+  }
+  sqlite3GetVarint(v,&k);
+  if( w==4 && (i64)k!=(i64)(int32_t)k ) return 0;
+  memmove(a+off+w,a+off,12+(w+4)*n-off);
+  for(i=0; i<w; i++){ a[off+i]=(u8)k; k >>= 8; }
+  put4byte(a+12+w*(n+1)+4*n,child);
+  p->nFree -= 6+bytes;
+  p->nCell++;
+  put2byte(a+1,p->nFree);
+  put2byte(a+3,n+1);
+  put2byte(a+5,12+w*(n+1));
+  return 1;
+}
+
+/* Only a structural write uses the slotted representation. Journal
+** the old image first. No read, scan or in-place row update pays this. */
+static SQLITE_NOINLINE int nbEdit(MemPage *p){
+  int i, rc, n = p->nCell, end = p->pBt->usableSize;
+  int top = end;
+  u8 *z;
+  assert( p->nbWidth && p->nOverflow==0 );
+  rc = sqlite3PagerWrite(p->pDbPage);
+  if( rc ) return rc;
+  z = sqlite3Malloc(p->pBt->pageSize);
+  if( !z ) return SQLITE_NOMEM_BKPT;
+  memcpy(z,p->aData,12);
+  z[0] = 5;
+  z[1] = z[2] = 0;
+  for(i=0; i<n; i++){
+    u8 v[9];
+    int k = sqlite3PutVarint(v,(u64)nbAt(p,i));
+    top -= k+4;
+    if( top<12+2*n ){
+      sqlite3_free(z);
+      return SQLITE_CORRUPT_PAGE(p);
+    }
+    put2byte(z+12+i*2,top);
+    memcpy(z+top,nbChild(p,i),4);
+    memcpy(z+top+4,v,k);
+  }
+  memset(z+12+2*n,0,top-(12+2*n));
+  put2byte(z+5,top);
+  memcpy(p->aData,z,end);
+  p->nFree = top-12-2*n;
+  p->nbWidth = 0;
+  sqlite3_free(z);
+  NB_INC(6);
+  return SQLITE_OK;
+}
+#if defined(NB_X86) && !defined(SQLITE_LEAF_SCALAR_ONLY) && !defined(SQLITE_LEAF_NO_AVX2)
+/* The tail read may reach into the child column, never past the page.
+** At least 16 children provide 64 bytes, and small pages with fewer
+** than 32 keys have additional room within the 512-byte minimum page. */
+__attribute__((target("avx2")))
+static inline unsigned nbMask(const u8 *z, __m256i q, int w){
+  __m256i a = _mm256_loadu_si256((const __m256i*)z);
+  if( w==4 ){
+    return (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(q,a)));
+  }
+  return (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(q,a)));
+}
+__attribute__((target("avx2")))
+static int nbVector(const u8 *a,int n,int w,i64 key){
+  int lanes = 32/w, groups = n/17, g = 0, r, rem, i;
+  unsigned full = (1u<<lanes)-1, m = 0;
+  __m256i q = w==4 ? _mm256_set1_epi32((int32_t)key) : _mm256_set1_epi64x(key);
+  while( g<groups ){
+    unsigned f = nbMask(a+w*g,q,w);
+    if( f!=full ){ g += __builtin_ctz(~f); break; }
+    g += lanes;
+  }
+  if( g>groups ) g = groups;
+  r = g*17;
+  rem = n-r;
+  if( rem==0 ) return n;
+  a += w*(groups+g*16);
+  for(i=0; i<16; i+=lanes) m |= nbMask(a+w*i,q,w)<<i;
+  i = __builtin_ctz(~m);
+  return r + (i>rem ? rem : i);
+}
+#endif
+static int nbRank(MemPage *p,i64 key){
+  int n = p->nCell, w = p->nbWidth, lo = 0, hi = n;
+  const u8 *a = p->aData+12;
+  int groups = n/17;
+  NB_INC(w==4 ? 0 : 1);
+  if( w==4 && key!=(i64)(int32_t)key ) return key<0 ? 0 : n;
+#if defined(NB_X86) && !defined(SQLITE_LEAF_SCALAR_ONLY) && !defined(SQLITE_LEAF_NO_AVX2)
+  if( (nbMode==2 || nbMode==4) && __builtin_cpu_supports("avx2") ){
+    NB_INC(2);
+    return nbVector(a,n,w,key);
+  }
+#endif
+  if( nbMode!=0 ){
+    int span = groups;
+    while( span>1 ){
+      int h = span>>1;
+      lo += (nbLoad(a+w*(lo+h-1),w)<key)*h;
+      span -= h;
+    }
+    if( span ) lo += nbLoad(a+w*lo,w)<key;
+    hi = 17*lo;
+    a += w*(groups+16*lo);
+    span = MIN(16,n-hi);
+    lo = 0;
+    if( span==0 ) return hi;
+    while( span>1 ){
+      int h = span>>1;
+      lo += (nbLoad(a+w*(lo+h-1),w)<key)*h;
+      span -= h;
+    }
+    return hi+lo+(nbLoad(a+w*lo,w)<key);
+  }
+  while( lo<hi ){
+    int mid = (lo+hi)>>1;
+    if( nbAt(p,mid)<key ) lo = mid+1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/*
+** Return the lower bound in a sorted column of little-endian u16 deltas.
+** The caller makes up to 32 bytes after the column readable. SIMD loads
+** can include these bytes, so clamp the vector rank to the column length.
+*/
+static inline unsigned nlRankLoad(const u8 *a){
+  return a[0] | ((unsigned)a[1]<<8);
+}
+
+static inline int nlRankScalar(const u8 *a, int n, unsigned q){
+  int i = 0;
+  while( n>1 ){
+    int h = n>>1;
+    i += (nlRankLoad(a+2*(i+h-1))<q)*h;
+    n -= h;
+  }
+  return i + (nlRankLoad(a+2*i)<q);
+}
+
+#if defined(NB_X86) && !defined(SQLITE_LEAF_SCALAR_ONLY)
+/* The subtraction saturates to zero exactly when the lane is >= q. */
+static inline unsigned nlRankMask128(const u8 *a, __m128i q){
+  __m128i v0 = _mm_loadu_si128((const __m128i*)a);
+  __m128i v1 = _mm_loadu_si128((const __m128i*)(a+16));
+  v0 = _mm_subs_epu16(q,v0);
+  v1 = _mm_subs_epu16(q,v1);
+  /* Signed saturation preserves whether each 16-bit result is zero. */
+  v0 = _mm_packs_epi16(v0,v1);
+  return (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v0,_mm_setzero_si128()));
+}
+
+static inline int nlRankSse2(const u8 *a, int n, unsigned q){
+  __m128i vq = _mm_set1_epi16((short)q);
+  int i = 0, k;
+  unsigned long long m;
+  if( n>32 ){
+    int h = n>>1;
+    i = (nlRankLoad(a+2*(h-1))<q)*h;
+    a += 2*i;
+  }
+  m = nlRankMask128(a,vq);
+  if( n>16 ) m |= (unsigned long long)nlRankMask128(a+32,vq)<<16 | (1ULL<<32);
+  else m |= 1ULL<<16;
+  k = i+__builtin_ctzll(m);
+  return k<n ? k : n;
+}
+
+#ifndef SQLITE_LEAF_NO_AVX2
+__attribute__((target("avx2")))
+static inline unsigned nlRankMask256(const u8 *a, __m256i q){
+  __m256i v = _mm256_loadu_si256((const __m256i*)a);
+  v = _mm256_cmpeq_epi16(_mm256_subs_epu16(q,v),_mm256_setzero_si256());
+  return (unsigned)_mm256_movemask_epi8(v);
+}
+
+__attribute__((target("avx2")))
+static int nlRankAvx2(const u8 *a, int n, unsigned q){
+  __m256i vq = _mm256_set1_epi16((short)q);
+  unsigned long long m;
+  int k;
+  if( n>32 ){
+    /* Select a window of 32 without branching on the query. On the left,
+    ** the pivot already matches. On the right, the prefix can be skipped. */
+    int h = n>>1;
+    int i = (nlRankLoad(a+2*(h-1))<q)*h;
+    m = nlRankMask256(a+2*i,vq)
+      | (unsigned long long)nlRankMask256(a+2*i+32,vq)<<32;
+    k = m ? i + (__builtin_ctzll(m)>>1) : n;
+  }else if( n>16 ){
+    m = nlRankMask256(a,vq) | (unsigned long long)nlRankMask256(a+32,vq)<<32;
+    k = m ? __builtin_ctzll(m)>>1 : n;
+  }else{
+    m = nlRankMask256(a,vq) | (1ULL<<32);
+    k = __builtin_ctzll(m)>>1;
+  }
+  return k<n ? k : n;
+}
+#endif
+#endif
+
+static int nlRank(const u8 *a, int n, unsigned q){
+#if defined(NB_X86) && !defined(SQLITE_LEAF_SCALAR_ONLY)
+  int i = 0;
+#ifdef SQLITE_BRANCH_TRIAL
+  if( nbMode!=2 && nbMode!=3 ) return nlRankScalar(a,n,q);
+#endif
+  /*
+  ** Narrow larger columns before scanning. The discarded prefix is below q,
+  ** and the lower bound can also be exactly at the end of the kept range.
+  */
+  while( n>64 ){
+    int h = n>>1;
+    i += (nlRankLoad(a+2*(i+h-1))<q)*h;
+    n -= h;
+  }
+  a += 2*i;
+#ifndef SQLITE_LEAF_NO_AVX2
+  if(
+# ifdef SQLITE_BRANCH_TRIAL
+      nbMode==2 &&
+# endif
+      __builtin_cpu_supports("avx2")
+  ){
+    return i+nlRankAvx2(a,n,q);
+  }
+#endif
+  return i+nlRankSse2(a,n,q);
+#else
+  return nlRankScalar(a,n,q);
+#endif
+}
+
+/*
+** A 0x1d leaf has the same bytes as a rowid leaf except for the flag
+** and slot array. Each record still contains its complete rowid varint.
+** Offsets are implicit. Each slot holds (key - firstKey) in little endian.
+** No auxiliary page or decoded key array is allocated.
+*/
+static int nlInit(MemPage *p){
+  int n = p->nCell, end = p->pBt->usableSize;
+  u8 *a = p->aData;
+  int top = get2byte(a+5), w;
+  CellInfo info;
+  if( n<16 || top<8+2*n || top>end || get2byte(a+1) || a[7]
+   || nlRankLoad(a+8)!=0
+  ) return SQLITE_CORRUPT_PAGE(p);
+  w = (end-top)/n;
+  if( w<12 || w*n!=end-top ) return SQLITE_CORRUPT_PAGE(p);
+  /* A local length is at most three bytes. The rowid is at most nine. */
+  if( (a[end-w]&a[end-w+1]&a[end-w+2]&128)!=0 ){
+    return SQLITE_CORRUPT_PAGE(p);
+  }
+  if( a[end-w]<128 ){
+    u64 key;
+    /* w>=12 leaves room for the full varint. A one-byte payload
+    ** length always fits locally on a table leaf. */
+    int len = sqlite3GetVarint(a+end-w+1,&key);
+    if( 1+len+a[end-w]!=w ) return SQLITE_CORRUPT_PAGE(p);
+    p->search.nlBase = (i64)key;
+  }else{
+    p->xParseCell(p,a+end-w,&info);
+    if( info.nSize!=w || info.nLocal!=info.nPayload ){
+      return SQLITE_CORRUPT_PAGE(p);
+    }
+    p->search.nlBase = info.nKey;
+  }
+  p->nlFirst = (u16)(end-w);
+  p->nlStride = (u16)w;
+  return SQLITE_OK;
+}
+
+/* The record contents never move. Restoring offsets also works when
+** another reader has cached a pointer to an unmodified record. */
+static void nlRestore(MemPage *p, int n, int w){
+  int i, off = p->pBt->usableSize;
+  for(i=0; i<n; i++){
+    off -= w;
+    put2byte(p->aCellIdx+2*i,off);
+  }
+  p->aData[0] = 13;
+  p->nlStride = 0;
+  p->search.aDataOfst = p->aData;
+}
+static SQLITE_NOINLINE int nlEdit(MemPage *p){
+  int rc = sqlite3PagerWrite(p->pDbPage);
+  if( rc==SQLITE_OK ) nlRestore(p,p->nCell,p->nlStride);
+  return rc;
+}
+
+/* Only a completed, already writable left page of an append split is
+** eligible. Variable lengths, overflow records, large key spans and
+** disorder retain ordinary slots. Stop at the first failed condition. */
+static SQLITE_NOINLINE void nlSeal(MemPage *p){
+  int n = p->nCell, end = p->pBt->usableSize, i, w, off;
+  u8 *a = p->aData, *slot = a+8;
+  i64 base = 0;
+  unsigned prev = 0;
+  if( n<16 || !nbMode || p->pgno==1 || ISAUTOVACUUM(p->pBt)
+   || a[0]!=13 || get2byte(a+1) || a[7]
+   || (p->pDbPage->flags&PGHDR_WRITEABLE)==0
+  ) return;
+  w = end-get2byteAligned(slot);
+  if( w<12 || end-w*n<8+2*n || get2byte(a+5)!=end-w*n ) return;
+  off = end;
+  for(i=0; i<n; i++,slot+=2){
+    const u8 *z;
+    i64 k;
+    u64 delta;
+    off -= w;
+    if( get2byteAligned(slot)!=off ) goto fallback;
+    z = a+off;
+    if( (*z++)&128 ){
+      if( (*z++)&128 ){
+        if( (*z++)&128 ) goto fallback;
+      }
+    }
+    k = sqlite3VarintValue(z);
+    if( i==0 ) base = k;
+    delta = (u64)k-(u64)base;
+    if( delta>65535 || (i && delta<=prev) || k<base ) goto fallback;
+    prev = (unsigned)delta;
+    slot[0] = (u8)delta;
+    slot[1] = (u8)(delta>>8);
+  }
+  a[0] = 0x1d;
+  p->nlFirst = (u16)(end-w);
+  p->nlStride = (u16)w;
+  p->search.nlBase = base;
+  return;
+fallback:
+  nlRestore(p,i,w);
+}
+
+static SQLITE_INLINE int nlSeek(BtCursor *cur, MemPage *p, i64 key, int *res){
+  int n = p->nCell, i = 0, cmp = 1;
+  u64 q = (u64)key-(u64)p->search.nlBase;
+  cur->info.nSize = 0;
+  if( key>=p->search.nlBase ){
+    i = q>65535 ? n : nlRank(p->aCellIdx,n,(unsigned)q);
+    if( i==n ){
+      i--;
+      cmp = -1;
+    }else if( nlRankLoad(p->aCellIdx+2*i)==q ){
+      cur->curFlags |= BTCF_ValidNKey;
+      cur->info.nKey = key;
+      cmp = 0;
+    }
+  }
+  cur->ix = (u16)i;
+  *res = cmp;
+  return SQLITE_OK;
+}
+
+#else
+# define nbCell(P,I) findCell(P,I)
+# define NB_INC(x) ((void)0)
+#endif
+
+
 static int decodeFlags(MemPage *pPage, int flagByte){
   BtShared *pBt;     /* A copy of pPage->pBt */
 
@@ -2059,6 +2598,20 @@ static int decodeFlags(MemPage *pPage, int flagByte){
   assert( sqlite3_mutex_held(pPage->pBt->mutex) );
   pBt = pPage->pBt;
   pPage->max1bytePayload = pBt->max1bytePayload;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  pPage->nbWidth = 0;
+  pPage->nbPending = 0;
+  pPage->nlStride = 0;
+  if( flagByte==0x1d ){
+    if( pPage->pgno==1 || ISAUTOVACUUM(pBt) ) return SQLITE_CORRUPT_PAGE(pPage);
+    flagByte = 13;
+  }
+  if( flagByte==0x15 || flagByte==0x25 ){
+    if( pPage->pgno==1 || ISAUTOVACUUM(pBt) ) return SQLITE_CORRUPT_PAGE(pPage);
+    pPage->nbWidth = flagByte==0x15 ? 4 : 8;
+    flagByte = 5;
+  }
+#endif
   if( flagByte>=(PTF_ZERODATA | PTF_LEAF) ){
     pPage->childPtrSize = 0;
     pPage->leaf = 1;
@@ -2223,6 +2776,9 @@ static SQLITE_NOINLINE int btreeCellSizeCheck(MemPage *pPage){
   if( !pPage->leaf ) iCellLast--;
   for(i=0; i<pPage->nCell; i++){
     pc = get2byteAligned(&data[cellOffset+i*2]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nlStride ) pc = nlOffset(pPage,i);
+#endif
     testcase( pc==iCellFirst );
     testcase( pc==iCellLast );
     if( pc<iCellFirst || pc>iCellLast ){
@@ -2230,6 +2786,12 @@ static SQLITE_NOINLINE int btreeCellSizeCheck(MemPage *pPage){
       return SQLITE_CORRUPT_PAGE(pPage);
     }
     sz = pPage->xCellSize(pPage, &data[pc]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nlStride && sz!=pPage->nlStride ){
+      pPage->isInit = 0;
+      return SQLITE_CORRUPT_PAGE(pPage);
+    }
+#endif
     testcase( pc+sz==usableSize );
     if( pc+sz>usableSize ){
       pPage->isInit = 0;
@@ -2273,15 +2835,30 @@ static int btreeInitPage(MemPage *pPage){
   pPage->cellOffset = (u16)(pPage->hdrOffset + 8 + pPage->childPtrSize);
   pPage->aCellIdx = data + pPage->childPtrSize + 8;
   pPage->aDataEnd = pPage->aData + pBt->pageSize;
-  pPage->aDataOfst = pPage->aData + pPage->childPtrSize;
+  nlDataOfst(pPage) = pPage->aData + pPage->childPtrSize;
   /* EVIDENCE-OF: R-37002-32774 The two-byte integer at offset 3 gives the
   ** number of cells on the page. */
   pPage->nCell = get2byte(&data[3]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nbWidth ){
+    int n = pPage->nCell;
+    int child = 12+n*pPage->nbWidth;
+    if( n<16 || n>MX_CELL(pBt) || child+4*n>(int)pBt->usableSize
+     || get2byte(data+5)!=child || get2byte(data+1)>pBt->usableSize-12 || data[7]
+    ) return SQLITE_CORRUPT_PAGE(pPage);
+    pPage->nFree = get2byte(data+1);
+    pPage->isInit = 1;
+    return SQLITE_OK;
+  }
+#endif
   if( pPage->nCell>MX_CELL(pBt) ){
     /* To many cells for a single page.  The page must be corrupt */
     return SQLITE_CORRUPT_PAGE(pPage);
   }
   testcase( pPage->nCell==MX_CELL(pBt) );
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( data[0]==0x1d && nlInit(pPage) ) return SQLITE_CORRUPT_PAGE(pPage);
+#endif
   /* EVIDENCE-OF: R-24089-57979 If a page contains no cells (which is only
   ** possible for a root page of a table that contains no rows) then the
   ** offset to the cell content area will equal the page size minus the
@@ -2325,7 +2902,7 @@ static void zeroPage(MemPage *pPage, int flags){
   pPage->cellOffset = (u16)first;
   pPage->aDataEnd = &data[pBt->pageSize];
   pPage->aCellIdx = &data[first];
-  pPage->aDataOfst = &data[pPage->childPtrSize];
+  nlDataOfst(pPage) = &data[pPage->childPtrSize];
   pPage->nOverflow = 0;
   assert( pBt->pageSize>=512 && pBt->pageSize<=65536 );
   pPage->maskPage = (u16)(pBt->pageSize - 1);
@@ -4360,6 +4937,12 @@ int sqlite3BtreeCommitPhaseOne(Btree *p, const char *zSuperJrnl){
       sqlite3PagerTruncateImage(pBt->pPager, pBt->nPage);
     }
 #endif
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pBt->nbChanged ){
+      sqlite3PagerVisitDirty(pBt->pPager,nbFinish);
+      pBt->nbChanged = 0;
+    }
+#endif
     rc = sqlite3PagerCommitPhaseOne(pBt->pPager, zSuperJrnl, 0);
     sqlite3BtreeLeave(p);
   }
@@ -5536,7 +6119,7 @@ static void assertParentIndex(MemPage *pParent, int iIdx, Pgno iChild){
   if( iIdx==pParent->nCell ){
     assert( get4byte(&pParent->aData[pParent->hdrOffset+8])==iChild );
   }else{
-    assert( get4byte(findCell(pParent, iIdx))==iChild );
+    assert( get4byte(nbCell(pParent, iIdx))==iChild );
   }
 }
 #else
@@ -5687,7 +6270,7 @@ static int moveToLeftmost(BtCursor *pCur){
   assert( pCur->eState==CURSOR_VALID );
   while( rc==SQLITE_OK && !(pPage = pCur->pPage)->leaf ){
     assert( pCur->ix<pPage->nCell );
-    pgno = get4byte(findCell(pPage, pCur->ix));
+    pgno = get4byte(nbCell(pPage, pCur->ix));
     rc = moveToChild(pCur, pgno);
   }
   return rc;
@@ -5925,6 +6508,24 @@ int sqlite3BtreeTableMoveto(
     assert( pPage->intKey );
     lwr = 0;
     upr = pPage->nCell-1;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nbWidth ){
+      /* A larger key must lie in the final child. A right bias on
+      ** that child affects the probe order only, never the bounds. */
+      if( (pCur->curFlags & BTCF_WriteFlag) && intKey>nbAt(pPage,upr) ){
+        lwr = pPage->nCell;
+        biasRight = 1;
+      }else{
+        lwr = nbRank(pPage,intKey);
+      }
+      goto moveto_table_next_layer;
+    }
+    if( pPage->nlStride ){
+      NB_INC(7);
+      return nlSeek(pCur,pPage,intKey,pRes);
+    }
+    if( !pPage->leaf ){ NB_INC(3); }
+#endif
     assert( biasRight==0 || biasRight==1 );
     idx = upr>>(1-biasRight); /* idx = biasRight ? upr : (lwr+upr)/2; */
     for(;;){
@@ -5937,7 +6538,20 @@ int sqlite3BtreeTableMoveto(
           }
         }
       }
-      nCellKey = sqlite3VarintValue(pCell);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+      /* Inline short slotted rowids. Examine each new byte only
+      ** when the preceding byte continues. */
+      if( pCell[0]<128 ){
+        nCellKey = pCell[0];
+      }else if( pCell[1]<128 ){
+        nCellKey = ((pCell[0]&127)<<7) | pCell[1];
+      }else if( pCell[2]<128 ){
+        nCellKey = ((pCell[0]&127)<<14) | ((pCell[1]&127)<<7) | pCell[2];
+      }else
+#endif
+      {
+        nCellKey = sqlite3VarintValue(pCell);
+      }
       if( nCellKey<intKey ){
         lwr = idx+1;
         if( lwr>upr ){ c = -1; break; }
@@ -5974,7 +6588,7 @@ moveto_table_next_layer:
     if( lwr>=pPage->nCell ){
       chldPg = get4byte(&pPage->aData[pPage->hdrOffset+8]);
     }else{
-      chldPg = get4byte(findCell(pPage, lwr));
+      chldPg = get4byte(nbCell(pPage, lwr));
     }
     pCur->ix = (u16)lwr;
     rc = moveToChild(pCur, chldPg);
@@ -6269,7 +6883,7 @@ bypass_moveto_root:
     if( lwr>=pPage->nCell ){
       chldPg = get4byte(&pPage->aData[pPage->hdrOffset+8]);
     }else{
-      chldPg = get4byte(findCell(pPage, lwr));
+      chldPg = get4byte(nbCell(pPage, lwr));
     }
 
     /* This block is similar to an in-lined version of:
@@ -6490,7 +7104,7 @@ static SQLITE_NOINLINE int btreePrevious(BtCursor *pCur){
   }
   if( !pPage->leaf ){
     int idx = pCur->ix;
-    rc = moveToChild(pCur, get4byte(findCell(pPage, idx)));
+    rc = moveToChild(pCur, get4byte(nbCell(pPage, idx)));
     if( rc ) return rc;
     rc = moveToRightmost(pCur);
   }else{
@@ -8133,6 +8747,16 @@ static int balance_quick(MemPage *pParent, MemPage *pPage, u8 *pSpace){
     while( ((*(pOut++) = *(pCell++))&0x80) && pCell<pStop );
 
     /* Insert the new divider cell into pParent. */
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( rc==SQLITE_OK && pParent->nbWidth ){
+      if( nbAppend(pParent,pSpace+4,(int)(pOut-pSpace)-4,pPage->pgno) ){
+        put4byte(pParent->aData+8,pgnoNew);
+        releasePage(pNew);
+        return SQLITE_OK;
+      }
+      rc = nbEdit(pParent);
+    }
+#endif
     if( rc==SQLITE_OK ){
       rc = insertCell(pParent, pParent->nCell, pSpace, (int)(pOut-pSpace),
                       0, pPage->pgno);
@@ -8380,6 +9004,12 @@ static int balance_nonroot(
   while( 1 ){
     if( rc==SQLITE_OK ){
       rc = getAndInitPage(pBt, pgno, &apOld[i], 0);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+      if( rc==SQLITE_OK && (apOld[i]->nbWidth || apOld[i]->nlStride) ){
+        rc = apOld[i]->nlStride ? nlEdit(apOld[i]) : nbEdit(apOld[i]);
+        if( rc ) releasePage(apOld[i]);
+      }
+#endif
     }
     if( rc ){
       memset(apOld, 0, (i+1)*sizeof(MemPage*));
@@ -9031,6 +9661,11 @@ static int balance_nonroot(
     );
     copyNodeContent(apNew[0], pParent, &rc);
     freePage(apNew[0], &rc);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  }else if( !ISAUTOVACUUM(pBt) && rc==SQLITE_OK && !apNew[0]->leaf
+         && apNew[0]->intKey ){
+    for(i=0; i<nNew; i++) nbStage(apNew[i],0);
+#endif
   }else if( ISAUTOVACUUM(pBt) && !leafCorrection ){
     /* Fix the pointer map entries associated with the right-child of each
     ** sibling page. All other pointer map entries have already been taken
@@ -9181,6 +9816,9 @@ static int anotherValidCursor(BtCursor *pCur){
 static int balance(BtCursor *pCur){
   int rc = SQLITE_OK;
   u8 aBalanceQuickSpace[13];
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  int nbQuick = 0;
+#endif
   u8 *pFree = 0;
 
   VVA_ONLY( int balance_quick_called = 0 );
@@ -9190,6 +9828,9 @@ static int balance(BtCursor *pCur){
     int iPage;
     MemPage *pPage = pCur->pPage;
 
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nbWidth ) break; /* successful direct append */
+#endif
     if( NEVER(pPage->nFree<0) && btreeComputeFreeSpace(pPage) ) break;
     if( pPage->nOverflow==0 && pPage->nFree*3<=(int)pCur->pBt->usableSize*2 ){
       /* No rebalance required as long as:
@@ -9228,6 +9869,15 @@ static int balance(BtCursor *pCur){
       int const iIdx = pCur->aiIdx[iPage-1];
 
       rc = sqlite3PagerWrite(pParent->pDbPage);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+      if( rc==SQLITE_OK && pParent->nbWidth
+#ifndef SQLITE_OMIT_QUICKBALANCE
+       && !(pPage->intKeyLeaf && pPage->nOverflow==1
+         && pPage->aiOvfl[0]==pPage->nCell && pParent->pgno!=1
+         && pParent->nCell==iIdx)
+#endif
+      ) rc = nbEdit(pParent);
+#endif
       if( rc==SQLITE_OK && pParent->nFree<0 ){
         rc = btreeComputeFreeSpace(pParent);
       }
@@ -9255,6 +9905,10 @@ static int balance(BtCursor *pCur){
           assert( balance_quick_called==0 );
           VVA_ONLY( balance_quick_called++ );
           rc = balance_quick(pParent, pPage, aBalanceQuickSpace);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+          nbQuick = 1;
+          if( rc==SQLITE_OK ) nlSeal(pPage);
+#endif
         }else
 #endif
         {
@@ -9303,6 +9957,11 @@ static int balance(BtCursor *pCur){
     }
   }while( rc==SQLITE_OK );
 
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( rc==SQLITE_OK && !pCur->pPage->leaf && pCur->pPage->intKey ){
+    nbStage(pCur->pPage,nbQuick);
+  }
+#endif
   if( pFree ){
     sqlite3PageFree(pFree);
   }
@@ -9625,6 +10284,12 @@ int sqlite3BtreeInsert(
   pPage = pCur->pPage;
   assert( pPage->intKey || pX->nKey>=0 || (flags & BTREE_PREFORMAT) );
   assert( pPage->leaf || !pPage->intKey );
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nlStride ){
+    rc = nlEdit(pPage);
+    if( rc ) return rc;
+  }
+#endif
   if( pPage->nFree<0 ){
     if( NEVER(pCur->eState>CURSOR_INVALID) ){
      /* ^^^^^--- due to the moveToRoot() call above */
@@ -9959,9 +10624,26 @@ int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
   **    bPreserve==2         Cursor won't move.  Set CURSOR_SKIPNEXT.
   */
   bPreserve = (flags & BTREE_SAVEPOSITION)!=0;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  /* For a table row the same physical cell is deleted even when the
+  ** cursor position must be saved. Use its size for both decisions. */
+  info.nSize = 0;
+  if( bPreserve && pPage->intKeyLeaf ){
+    if( pCur->info.nSize ){
+      assertCellInfo(pCur);
+      info = pCur->info;
+    }else{
+      pPage->xParseCell(pPage,pCell,&info);
+    }
+  }
+#endif
   if( bPreserve ){
     if( !pPage->leaf
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+     || (pPage->nFree+(info.nSize ? info.nSize : pPage->xCellSize(pPage,pCell))+2) >
+#else
      || (pPage->nFree+pPage->xCellSize(pPage,pCell)+2) >
+#endif
                                                    (int)(pBt->usableSize*2/3)
      || pPage->nCell==1  /* See dbfuzz001.test for a test case */
     ){
@@ -10005,7 +10687,15 @@ int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
   ** itself from within the page.  */
   rc = sqlite3PagerWrite(pPage->pDbPage);
   if( rc ) return rc;
-  BTREE_CLEAR_CELL(rc, pPage, pCell, info);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( info.nSize==0 || info.nLocal!=info.nPayload )
+#endif
+  {
+    BTREE_CLEAR_CELL(rc, pPage, pCell, info);
+  }
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nlStride ) nlRestore(pPage,pPage->nCell,pPage->nlStride);
+#endif
   dropCell(pPage, iCellIdx, info.nSize, &rc);
   if( rc ) return rc;
 
@@ -10314,12 +11004,15 @@ static int clearDatabasePage(
   }
   hdr = pPage->hdrOffset;
   for(i=0; i<pPage->nCell; i++){
-    pCell = findCell(pPage, i);
+    pCell = nbCell(pPage, i);
     if( !pPage->leaf ){
       rc = clearDatabasePage(pBt, get4byte(pCell),
                              (freePageFlag+2)|1, pnChange);
       if( rc ) goto cleardatabasepage_out;
     }
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nbWidth ) continue;
+#endif
     BTREE_CLEAR_CELL(rc, pPage, pCell, info);
     if( rc ) goto cleardatabasepage_out;
   }
@@ -10336,6 +11029,10 @@ static int clearDatabasePage(
   if( (freePageFlag&1)!=0 ){
     freePage(pPage, &rc);
   }else if( (rc = sqlite3PagerWrite(pPage->pDbPage))==0 ){
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nbWidth ) pPage->aData[hdr] = 5;
+    if( pPage->nlStride ) pPage->aData[hdr] = 13;
+#endif
     zeroPage(pPage, pPage->aData[hdr] | PTF_LEAF);
   }
 
@@ -10642,7 +11339,7 @@ int sqlite3BtreeCount(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){
     if( iIdx==pPage->nCell ){
       rc = moveToChild(pCur, get4byte(&pPage->aData[pPage->hdrOffset+8]));
     }else{
-      rc = moveToChild(pCur, get4byte(findCell(pPage, iIdx)));
+      rc = moveToChild(pCur, get4byte(nbCell(pPage, iIdx)));
     }
   }
 
@@ -11005,6 +11702,12 @@ static int checkTreePage(
                    "btreeInitPage() returns error code %d", rc);
     goto end_of_check;
   }
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nbWidth ){
+    /* Contiguous columns were bounds-checked by btreeInitPage(). */
+    doCoverageCheck = 0;
+  }else
+#endif
   if( (rc = btreeComputeFreeSpace(pPage))!=0 ){
     assert( rc==SQLITE_CORRUPT );
     checkAppendMsg(pCheck, "free space corruption", rc);
@@ -11055,10 +11758,22 @@ static int checkTreePage(
   for(i=nCell-1; i>=0 && pCheck->mxErr; i--){
     CellInfo info;
 
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nbWidth ){
+      pCheck->v2 = i;
+      pCell = nbChild(pPage,i);
+      info.nKey = nbAt(pPage,i);
+      info.nPayload = info.nLocal = 0;
+      goto nb_check_key;
+    }
+#endif
     /* Check cell size */
     pCheck->v2 = i;
     assert( pCellIdx==&data[cellStart + i*2] );
     pc = get2byteAligned(pCellIdx);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nlStride ) pc = nlOffset(pPage,i);
+#endif
     pCellIdx -= 2;
     if( pc<contentOffset || pc>usableSize-4 ){
       checkAppendMsg(pCheck, "Offset %u out of range %u..%u",
@@ -11068,6 +11783,15 @@ static int checkTreePage(
     }
     pCell = &data[pc];
     pPage->xParseCell(pPage, pCell, &info);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( pPage->nlStride && (info.nSize!=pPage->nlStride
+       || info.nPayload!=info.nLocal || info.nKey<pPage->search.nlBase
+       || (u64)info.nKey-(u64)pPage->search.nlBase!=nlRankLoad(pCellIdx+2)) ){
+      checkAppendMsg(pCheck, "Native leaf key or record mismatch");
+      doCoverageCheck = 0;
+      continue;
+    }
+#endif
     if( pc+info.nSize>usableSize ){
       checkAppendMsg(pCheck, "Extends off end of page");
       doCoverageCheck = 0;
@@ -11079,6 +11803,9 @@ static int checkTreePage(
       continue;
     }
 
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+nb_check_key:
+#endif
     /* Check for integer primary key out of range */
     if( pPage->intKey ){
       if( keyCanBeEqual ? (info.nKey > maxKey) : (info.nKey >= maxKey) ){

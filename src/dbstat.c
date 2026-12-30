@@ -414,11 +414,27 @@ static int statDecodePage(Btree *pBt, StatPage *p){
   int nHdr;
   int isLeaf;
   int szPage;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  int branchWidth = 0;
+  int leafStride = 0;
+#endif
 
   u8 *aData = p->aPg;
   u8 *aHdr = &aData[p->iPgno==1 ? 100 : 0];
 
   p->flags = aHdr[0];
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( p->flags==0x1d ){
+    p->flags = 0x0d;
+    leafStride = -1;
+  }else if( p->flags==0x15 || p->flags==0x25 ){
+    branchWidth = p->flags==0x15 ? 4 : 8;
+    p->flags = 0x05;
+  }
+  if( (branchWidth || leafStride)
+   && (p->iPgno==1 || get2byte(aHdr+3)<16 || aHdr[7])
+  ) goto statPageIsCorrupt;
+#endif
   if( p->flags==0x0A || p->flags==0x0D ){
     isLeaf = 1;
     nHdr = 8;
@@ -438,6 +454,9 @@ static int statDecodePage(Btree *pBt, StatPage *p){
   nUnused -= nHdr + 2*p->nCell;
   nUnused += (int)aHdr[7];
   iOff = get2byte(&aHdr[1]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( branchWidth ) iOff = 0; /* Bytes 1-2 store the slotted budget */
+#endif
   while( iOff ){
     int iNext;
     if( iOff>=szPage ) goto statPageIsCorrupt;
@@ -456,6 +475,24 @@ static int statDecodePage(Btree *pBt, StatPage *p){
     sqlite3BtreeEnter(pBt);
     nUsable = szPage - sqlite3BtreeGetReserveNoMutex(pBt);
     sqlite3BtreeLeave(pBt);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+    if( branchWidth ){
+      int child = 12+branchWidth*p->nCell;
+      if( child+4*p->nCell>nUsable || get2byte(aHdr+5)!=child ){
+        goto statPageIsCorrupt;
+      }
+      p->nUnused = nUsable - (child+4*p->nCell);
+    }else if( leafStride ){
+      int top = get2byte(aHdr+5);
+      if( top<8+2*p->nCell || top>nUsable || get2byte(aHdr+1) ){
+        goto statPageIsCorrupt;
+      }
+      leafStride = (nUsable-top)/p->nCell;
+      if( leafStride<12 || top+leafStride*p->nCell!=nUsable ){
+        goto statPageIsCorrupt;
+      }
+    }
+#endif
     p->aCell = sqlite3_malloc64((p->nCell+1) * sizeof(StatCell));
     if( p->aCell==0 ) return SQLITE_NOMEM_BKPT;
     memset(p->aCell, 0, (p->nCell+1) * sizeof(StatCell));
@@ -463,7 +500,16 @@ static int statDecodePage(Btree *pBt, StatPage *p){
     for(i=0; i<p->nCell; i++){
       StatCell *pCell = &p->aCell[i];
 
-      iOff = get2byte(&aData[nHdr+i*2]);
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+      if( branchWidth ){
+        iOff = 12 + p->nCell*branchWidth + 4*i;
+      }else if( leafStride ){
+        iOff = nUsable - leafStride*(i+1);
+      }else
+#endif
+      {
+        iOff = get2byte(&aData[nHdr+i*2]);
+      }
       if( iOff<nHdr || iOff>=szPage ) goto statPageIsCorrupt;
       if( !isLeaf ){
         pCell->iChildPg = sqlite3Get4byte(&aData[iOff]);
