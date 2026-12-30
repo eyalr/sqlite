@@ -176,7 +176,7 @@ void *sqlite3PagerGetData(DbPage *);
 void *sqlite3PagerGetExtra(DbPage *);
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
 void sqlite3PagerVisitDirty(Pager*, void (*)(DbPage*));
-#endif 
+#endif
 
 /* Functions used to manage pager transactions and savepoints. */
 void sqlite3PagerPagecount(Pager*, int*);

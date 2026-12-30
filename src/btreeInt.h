@@ -249,7 +249,7 @@ typedef struct CellInfo CellInfo;
 # ifdef SQLITE_FILE_HEADER
 #  error Native branch files require a private signature
 # endif
-# define SQLITE_FILE_HEADER "SIMD leaves v02"
+# define SQLITE_FILE_HEADER "SIMD leaves v03"
 #endif
 #ifndef SQLITE_FILE_HEADER /* 123456789 123456 */
 #  define SQLITE_FILE_HEADER "SQLite format 3"
@@ -303,7 +303,7 @@ struct MemPage {
   u16 aiOvfl[4];       /* Insert the i-th overflow cell before the aiOvfl-th
                        ** non-overflow cell */
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  u16 nlStride;        /* Nonzero for a fixed-stride table leaf */
+  u16 nlStride;        /* 0 slots, 1 editable groups, else fixed width */
   u16 nlFirst;         /* Offset of the first record on that leaf */
 #endif
   u8 *apOvfl[4];       /* Pointers to the body of overflow cells */
@@ -316,7 +316,7 @@ struct MemPage {
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
   union {
     u8 *aDataOfst;     /* Data after child pointer for ordinary binary search */
-    i64 nlBase;        /* Only used by fixed-stride rowid leaves */
+    i64 nlBase;        /* First rowid on either native leaf format */
   } search;
 #else
   u8 *aDataOfst;       /* Same as aData for leaves.  aData+4 for interior */
@@ -481,7 +481,12 @@ struct BtShared {
   u8 *pTmpSpace;        /* Temp space sufficient to hold a single cell */
   int nPreformatSize;   /* Size of last cell written by TransferRow() */
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  u8 nbChanged;        /* Set when a branch might need encoding */
+  u8 nbChanged;        /* A dirty page might need encoding */
+  struct NbHint {
+    i64 base;          /* First separator at the previous balance */
+    u32 scale;         /* Estimated separators per key, in Q32 */
+    Pgno pgno;         /* Collisions only discard a hint */
+  } aHint[4];
 #endif
 };
 

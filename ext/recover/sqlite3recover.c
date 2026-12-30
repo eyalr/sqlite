@@ -2202,19 +2202,39 @@ static int recoverIsNativePage(const u8 *a, int n){
   int i;
   if( nCell<16 || a[7] ) return 0;
 
-  if( a[0]==0x1d ){
+  if( a[0]==0x1d || a[0]==0x2d ){
+    int grouped = a[0]==0x2d;
+    int off = n;
     int w;
     i64 iBase = 0;
     u32 iPrev = 0;
     if( recoverGetU16(&a[1]) || iTop<8+2*nCell || iTop>n ) return 0;
     w = (n-iTop)/nCell;
-    if( w<12 || w*nCell!=n-iTop ) return 0;
+    if( grouped ){
+      if( nCell>256 || iTop<8+2*(nCell+(nCell-1)/32) ) return 0;
+    }else if( w<12 || w*nCell!=n-iTop ){
+      return 0;
+    }
     for(i=0; i<nCell; i++){
-      const u8 *pCell = &a[n-w*(i+1)];
+      const u8 *pCell;
       const u8 *pDelta = &a[8+2*i];
       u32 delta = pDelta[0] | (pDelta[1]<<8);
       i64 nPayload, iKey;
-      int nByte = recoverGetVarint(pCell, &nPayload);
+      int nByte;
+      if( grouped ){
+        if( i && i%32==0 ){
+          int upper = recoverGetU16(a+8+2*(nCell+i/32-1));
+          if( upper>off ) return 0;
+          off = upper;
+        }
+        w = pDelta[0];
+        delta = pDelta[1];
+        if( w<12 ) return 0;
+      }
+      off -= w;
+      if( off<iTop ) return 0;
+      pCell = a+off;
+      nByte = recoverGetVarint(pCell, &nPayload);
       if( nByte>3 || nPayload<=0 ) return 0;
       nByte += recoverGetVarint(pCell+nByte, &iKey);
       if( nPayload!=w-nByte ) return 0;
@@ -2226,6 +2246,7 @@ static int recoverIsNativePage(const u8 *a, int n){
       if( (sqlite3_uint64)iKey-(sqlite3_uint64)iBase!=delta ) return 0;
       iPrev = delta;
     }
+    if( off!=iTop ) return 0;
   }else{
     int w = a[0]==0x15 ? 4 : 8;
     int nGuess = 12 + recoverGetU16(&a[1]) + 6*nCell;
@@ -2267,7 +2288,7 @@ static int recoverIsValidPage(u8 *aTmp, const u8 *a, int n){
 
   eType = (int)a[0];
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  if( eType==0x1d || eType==0x15 || eType==0x25 ){
+  if( eType==0x1d || eType==0x2d || eType==0x15 || eType==0x25 ){
     return recoverIsNativePage(a, n);
   }
 #endif
@@ -2574,7 +2595,7 @@ static int recoverVfsRead(sqlite3_file *pFd, void *aBuf, int nByte, i64 iOff){
         memcpy(p->pPage1Disk, aBuf, nByte);
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
         /* Match SQLITE_FILE_HEADER in the native b-tree build. */
-        memcpy(aHdr, "SIMD leaves v02", 16);
+        memcpy(aHdr, "SIMD leaves v03", 16);
 #endif
         aHdr[18] = a[18];
         aHdr[19] = a[19];

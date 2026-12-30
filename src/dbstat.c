@@ -417,6 +417,7 @@ static int statDecodePage(Btree *pBt, StatPage *p){
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
   int branchWidth = 0;
   int leafStride = 0;
+  int groupOff = 0;
 #endif
 
   u8 *aData = p->aPg;
@@ -424,7 +425,10 @@ static int statDecodePage(Btree *pBt, StatPage *p){
 
   p->flags = aHdr[0];
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  if( p->flags==0x1d ){
+  if( p->flags==0x2d ){
+    leafStride = 1;
+    p->flags = 0x0d;
+  }else if( p->flags==0x1d ){
     p->flags = 0x0d;
     leafStride = -1;
   }else if( p->flags==0x15 || p->flags==0x25 ){
@@ -482,6 +486,13 @@ static int statDecodePage(Btree *pBt, StatPage *p){
         goto statPageIsCorrupt;
       }
       p->nUnused = nUsable - (child+4*p->nCell);
+    }else if( leafStride==1 ){
+      int n = p->nCell;
+      if( n>256 || 8+2*(n+(n-1)/32)>nUsable || get2byte(aHdr+1) ){
+        goto statPageIsCorrupt;
+      }
+      p->nUnused = nUsable - 8 - 2*(n+(n-1)/32);
+      groupOff = nUsable;
     }else if( leafStride ){
       int top = get2byte(aHdr+5);
       if( top<8+2*p->nCell || top>nUsable || get2byte(aHdr+1) ){
@@ -503,6 +514,19 @@ static int statDecodePage(Btree *pBt, StatPage *p){
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
       if( branchWidth ){
         iOff = 12 + p->nCell*branchWidth + 4*i;
+      }else if( leafStride==1 ){
+        int w = aData[8+2*i];
+        if( i>0 && i%32==0 ){
+          int upper = get2byte(aData+8+2*(p->nCell+i/32-1));
+          if( upper>groupOff ) goto statPageIsCorrupt;
+          groupOff = upper;
+        }
+        groupOff -= w;
+        if( w<12 || groupOff<8+2*(p->nCell+(p->nCell-1)/32) ){
+          goto statPageIsCorrupt;
+        }
+        p->nUnused -= w;
+        iOff = groupOff;
       }else if( leafStride ){
         iOff = nUsable - leafStride*(i+1);
       }else

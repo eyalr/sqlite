@@ -109,7 +109,7 @@ struct DbdataCursor {
   int nCell;                      /* Number of cells on aPage[] */
   int iCell;                      /* Current cell number */
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  int nNativeStride;              /* Cell size on a fixed-stride leaf */
+  int nNativeStride;              /* 1 for groups, else fixed cell size */
   int nNativeReserve;             /* Reserved bytes in raw page blobs */
 #endif
   int bOnePage;                   /* True to stop after one page */
@@ -630,7 +630,13 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
         int n = get_uint16(&a[3]);
         int nUsable = pCsr->nPage - pCsr->nNativeReserve;
         int iTop = get_uint16(&a[5]);
-        if( a[0]==0x1d ){
+        if( a[0]==0x2d ){
+          if( n>=16 && n<=256 && 8+2*(n+(n-1)/32)<=iTop && iTop<=nUsable ){
+            pCsr->nNativeStride = 1;
+          }else{
+            pCsr->nCell = 0;
+          }
+        }else if( a[0]==0x1d ){
           if( n>=16 && iTop>=8+2*n && iTop<=nUsable
            && (nUsable-iTop)%n==0 && (nUsable-iTop)/n>=12
           ){
@@ -684,6 +690,7 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
           case 0x0a:
             break;
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
+          case 0x2d:
           case 0x1d:
             if( pCsr->nNativeStride==0 ) pCsr->iCell = pCsr->nCell;
             /* fall through */
@@ -704,8 +711,29 @@ static int dbdataNext(sqlite3_vtab_cursor *pCursor){
           if( pCsr->nNativeStride ){
             int nStride = pCsr->nNativeStride;
             int nLen;
-            iOff = pCsr->nPage - pCsr->nNativeReserve
-                 - (pCsr->iCell+1)*nStride;
+            iOff = pCsr->nPage - pCsr->nNativeReserve;
+            if( nStride==1 ){
+              u8 *a = pCsr->aPage;
+              int k = pCsr->iCell;
+              int g = k/32;
+              int j;
+              if( g ){
+                int end = get_uint16(a+8+2*(pCsr->nCell+g-1));
+                if( end>iOff ){
+                  pCsr->iCell++;
+                  continue;
+                }
+                iOff = end;
+              }
+              for(j=32*g; j<=k; j++) iOff -= a[8+2*j];
+              nStride = a[8+2*k];
+              if( nStride<12 || iOff<get_uint16(a+5) ){
+                pCsr->iCell++;
+                continue;
+              }
+            }else{
+              iOff -= (pCsr->iCell+1)*nStride;
+            }
             nLen = dbdataGetVarintU32(&pCsr->aPage[iOff], &nPayload);
             if( nLen>3 || nPayload<=0 || nPayload+nLen
                 +dbdataGetVarint(&pCsr->aPage[iOff+nLen], &pCsr->iIntkey)

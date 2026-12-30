@@ -1,0 +1,89 @@
+# 2026-12-29
+#
+#    May you do good and not evil.
+#    May you find forgiveness for yourself and forgive others.
+#    May you share freely, never taking more than you give.
+#
+#***********************************************************************
+# Check the experimental SQLite rowid leaf formats. Both the physical
+# assertions and the SQL checks should survive a close and reopen.
+
+set testdir [file dirname $argv0]
+source $testdir/tester.tcl
+ifcapable !cte { finish_test; return }
+
+db eval {
+  PRAGMA auto_vacuum=0;
+  PRAGMA page_size=4096;
+  PRAGMA journal_mode=DELETE;
+  CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);
+}
+proc page_bytes {offset size} {
+  set f [open test.db rb]
+  seek $f $offset
+  set s [read $f $size]
+  close $f
+  return $s
+}
+if {[page_bytes 0 16] ne "SIMD leaves v03\x00"} {
+  finish_test
+  return
+}
+proc grouped_pages {} {
+  set count 0
+  set b [page_bytes 0 [file size test.db]]
+  for {set n 4096} {$n<[string length $b]} {incr n 4096} {
+    if {[string index $b $n] eq "\x2d"} { incr count }
+  }
+  return $count
+}
+
+do_execsql_test leafgroup-1 {
+  WITH RECURSIVE c(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<8000
+  ) INSERT INTO t SELECT 100000+3*i,zeroblob(72) FROM c;
+  SELECT count(*),sum(length(v)) FROM t;
+} {8000 576000}
+do_test leafgroup-2 {
+  db eval {UPDATE t SET v=zeroblob(73) WHERE id%12=1}
+  expr {[grouped_pages]>100}
+} 1
+do_execsql_test leafgroup-3 {
+  PRAGMA integrity_check;
+  SELECT count(*),sum(length(v)) FROM t;
+} {ok 8000 578000}
+db close
+sqlite3 db test.db
+do_execsql_test leafgroup-4 {
+  PRAGMA cell_size_check=ON;
+  SELECT id,length(v) FROM t WHERE id>=100094 LIMIT 3;
+  SELECT count(*) FROM t WHERE id IN (100001,100003,123999,124000);
+  SAVEPOINT r;
+  UPDATE t SET v=zeroblob(99) WHERE id%30=1;
+  DELETE FROM t WHERE id%7=1;
+  ROLLBACK TO r;
+  RELEASE r;
+  SELECT count(*),sum(length(v)) FROM t;
+  PRAGMA integrity_check;
+} {100096 72 100099 72 100102 72 2 8000 578000 ok}
+do_execsql_test leafgroup-5 {
+  BEGIN;
+  UPDATE t SET v=zeroblob(74) WHERE id%12=1;
+  DELETE FROM t WHERE id=100096;
+  INSERT INTO t VALUES(100095,zeroblob(25));
+  UPDATE t SET v=zeroblob(9000) WHERE id=100099;
+  COMMIT;
+  SELECT id,length(v) FROM t WHERE id BETWEEN 100094 AND 100103;
+  PRAGMA integrity_check;
+} {100095 25 100099 9000 100102 72 ok}
+do_execsql_test leafgroup-6 {
+  CREATE TABLE r(key INTEGER PRIMARY KEY, v);
+  WITH RECURSIVE c(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<24576
+  ) INSERT INTO r SELECT 4503599627370496+3*((i*40507)%24576),zeroblob(72) FROM c;
+  SELECT count(*),min(key),max(key) FROM r;
+  SELECT count(*) FROM t;
+  PRAGMA integrity_check;
+} {24576 4503599627370496 4503599627444221 8000 ok}
+
+finish_test

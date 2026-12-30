@@ -1194,7 +1194,12 @@ static int ptrmapGet(BtShared *pBt, Pgno key, u8 *pEType, Pgno *pPgno){
   ((P)->aData + ((P)->maskPage & get2byteAligned(&(P)->aCellIdx[2*(I)])))
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
 # define nlDataOfst(P) ((P)->search.aDataOfst)
-# define nlOffset(P,I) ((P)->nlFirst - (I)*(P)->nlStride)
+# define NG_GROUP 1
+static int ngOffset(MemPage*, int);
+# define nlOffset(P,I) ((P)->nlStride==NG_GROUP ? ngOffset(P,I) \
+                         : (P)->nlFirst - (I)*(P)->nlStride)
+# define nlSize(P,I) ((P)->nlStride==NG_GROUP ? (P)->aCellIdx[2*(I)] \
+                       : (P)->nlStride)
 # define findCell(P,I) ((P)->nlStride ? (P)->aData+nlOffset(P,I) : findSlottedCell(P,I))
 #else
 # define nlDataOfst(P) ((P)->aDataOfst)
@@ -1427,16 +1432,18 @@ static void btreeParseCell(
   if( pPage->nlStride ){
     u8 *z = pPage->aData + nlOffset(pPage,iCell);
     int len = z[0];
+    int w = nlSize(pPage,iCell);
     /* A local, single-byte payload length and the known cell width
     ** locate the payload without decoding the rowid varint again. */
-    if( len<128 && len+2<=pPage->nlStride && len+10>=pPage->nlStride ){
+    if( len<128 && len+2<=w && len+10>=w ){
       const u8 *slot = pPage->aCellIdx + 2*iCell;
-      unsigned d = slot[0] | ((unsigned)slot[1]<<8);
+      unsigned d = pPage->nlStride==NG_GROUP ? slot[1]
+                 : slot[0] | ((unsigned)slot[1]<<8);
       pInfo->nKey = (i64)((u64)pPage->search.nlBase + d);
-      pInfo->nSize = pPage->nlStride;
+      pInfo->nSize = (u16)w;
       pInfo->nLocal = (u16)len;
       pInfo->nPayload = (u32)len;
-      pInfo->pPayload = z + (pPage->nlStride-len);
+      pInfo->pPayload = z + (w-len);
       return;
     }
     pPage->xParseCell(pPage,z,pInfo);
@@ -2197,6 +2204,57 @@ done:
   sqlite3_free(z);
 }
 
+/* While a writable parent is still slotted, its separators are often
+** nearly evenly spaced. Use their extrema to predict a small bracket.
+** Neither endpoint is trusted. Verify against the current cells before
+** narrowing the search. Even a stale hint can only change probe order.
+** Suppress a poor prediction until the next balance of this parent. */
+static SQLITE_NOINLINE void nbPredict(MemPage *p){
+  int last = p->nCell-1;
+  struct NbHint *h = &p->pBt->aHint[p->pgno&3];
+  i64 a = sqlite3VarintValue(findCellPastPtr(p,0));
+  i64 b = sqlite3VarintValue(findCellPastPtr(p,last));
+  u64 span = (u64)b-(u64)a;
+  if( b>a && span>(u64)last && span<=0xffffffff ){
+    h->pgno = p->pgno;
+    h->base = a;
+    h->scale = (u32)(((u64)last<<32)/span);
+    p->nbPending = 3;
+  }
+}
+
+static SQLITE_NOINLINE int nbProbe(MemPage *p, i64 key){
+  int n = p->nCell;
+  int lo = 0, hi = n;
+  struct NbHint *h = &p->pBt->aHint[p->pgno&3];
+  u64 d = (u64)key-(u64)h->base;
+  if( h->pgno==p->pgno && d<=0xffffffff ){
+    u64 pos = (d*h->scale)>>32;
+    if( pos<(u64)n ){
+      int l = MAX(0,(int)pos-3);
+      int u = MIN(n,(int)pos+5);
+      if( l>0 && sqlite3VarintValue(findCellPastPtr(p,l-1))>=key ){
+        hi = l-1;
+      }else if( u<n && sqlite3VarintValue(findCellPastPtr(p,u))<key ){
+        lo = u+1;
+      }else{
+        lo = l;
+        hi = u;
+        goto narrow;
+      }
+    }
+  }
+  p->nbPending = 1;
+narrow:
+  while( lo<hi ){
+    int mid = (lo+hi)/2;
+    i64 k = sqlite3VarintValue(findCellPastPtr(p,mid));
+    if( k<key ) lo = mid+1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /* A burst of general splits or merges can revisit one parent hundreds
 ** of times. Leave its divider cells writable until commit. A spilled
 ** slotted page stays valid and needs no extra write or read-time fixup. */
@@ -2207,15 +2265,22 @@ static void nbStage(MemPage *p,int quick){
     nbStore(p);
   }else{
     p->nbPending = 1;
+    if( !quick && !p->nOverflow && p->nCell>=64 ) nbPredict(p);
     p->pBt->nbChanged = 1;
   }
 }
+static void ngPack(MemPage*);
 static void nbFinish(DbPage *page){
   MemPage *p = (MemPage*)sqlite3PagerGetExtra(page);
   if( p->isInit && p->nbPending && !(page->flags&PGHDR_DONT_WRITE)
    && p->pDbPage==page && p->aData==page->pData && p->pgno==page->pgno ){
+    int pending = p->nbPending;
     p->nbPending = 0;
-    nbStore(p);
+    if( pending==2 ){
+      ngPack(p);
+    }else{
+      nbStore(p);
+    }
   }
 }
 
@@ -2503,11 +2568,235 @@ static int nlInit(MemPage *p){
   return SQLITE_OK;
 }
 
-/* The record contents never move. Restoring offsets also works when
-** another reader has cached a pointer to an unmodified record. */
+/*
+** Editable rowid leaves (0x2d). There are at most 256 cells, in groups
+** of 32. A 64-byte group contains (width,delta) pairs, where delta is
+** the distance from the first key. Viewed as little-endian u16 these
+** compare directly with q<<8, independent of the width. The final group
+** can be short. Keep the key column dense so nlRank() needs no changes.
+**
+** Each group packs its cells backwards from its own upper bound. The
+** first ends at usableSize. Other ends are 2-byte big-endian offsets
+** immediately after the column. The gaps belong to the groups. The
+** anchor of the next group or the end of the directory bounds growth.
+** Bytes 5..6 still point to the lowest cell. No freeblock list is used.
+*/
+#define NG_TRAILER(N) (2*(((N)-1)/32))
+#define NG_LIMIT(N)   (8+2*(N)+NG_TRAILER(N))
+static int ngEnd(MemPage *p, int g){
+  return g ? get2byte(p->aCellIdx+2*(p->nCell+g-1)) : p->pBt->usableSize;
+}
+
+/* Widths are the low bytes of descriptors. Sum just the prefix of this
+** group. Independent 16-bit partial sums cannot overflow (32*255). */
+static int ngOffset(MemPage *p, int i){
+  int start = i & ~31;
+  int n = i-start+1;
+  int end = ngEnd(p, i/32);
+  const u8 *a = p->aCellIdx + 2*start;
+  u64 sum = 0;
+  if( SQLITE_BYTEORDER==1234 ){
+    while( n>=4 ){
+      u64 x;
+      memcpy(&x, a, 8);
+      sum += x & (u64)0x00ff00ff00ff00ffULL;
+      a += 8;
+      n -= 4;
+    }
+    sum += sum >> 32;
+    sum += sum >> 16;
+    end -= (u16)sum;
+  }
+  while( n-- ){ end -= *a; a += 2; }
+  return end;
+}
+
+/* Bound and cross-check all record extents before making the page usable.
+** No lookup on an initialized page needs to parse a preceding record. */
+static int ngInit(MemPage *p){
+  u8 *a = p->aData;
+  int n = p->nCell, end = p->pBt->usableSize;
+  int i, off = end;
+  int freeBytes = end-8-2*n;
+  i64 base = 0;
+  if( n<16 || n>256 || NG_LIMIT(n)>end || get2byte(a+1) || a[7] ){
+    return SQLITE_CORRUPT_PAGE(p);
+  }
+  for(i=0; i<n; i++){
+    int w = a[8+2*i], d = a[9+2*i];
+    CellInfo info;
+    if( i%32==0 ){
+      int limit = ngEnd(p,i/32);
+      if( limit>off ) return SQLITE_CORRUPT_PAGE(p);
+      off = limit;
+    }
+    off -= w;
+    if( w<12 || off<NG_LIMIT(n) || (a[off]&a[off+1]&128) ){
+      return SQLITE_CORRUPT_PAGE(p);
+    }
+    p->xParseCell(p,a+off,&info);
+    if( i==0 ) base = info.nKey;
+    if( info.nSize!=w || info.nPayload!=info.nLocal || info.nKey<base
+     || (u64)info.nKey-(u64)base!=(u64)d || (i && d<=a[7+2*i])
+    ) return SQLITE_CORRUPT_PAGE(p);
+    freeBytes -= w;
+  }
+  if( off!=get2byte(a+5) ) return SQLITE_CORRUPT_PAGE(p);
+  p->nFree = freeBytes;
+  p->nlStride = NG_GROUP;
+  p->nlFirst = (u16)(end-a[8]);
+  p->search.nlBase = base;
+  return SQLITE_OK;
+}
+
+/* Distribute the available space over the groups. Source records are
+** already contiguous in reverse order. Move the lowest group first so
+** that a move can never clobber the next source. */
+static void ngSpace(MemPage *p){
+  int n = p->nCell, groups = (n+31)/32;
+  int g, i, from = get2byte(p->aData+5);
+  int slack = from-NG_LIMIT(n);
+  u8 *a = p->aData;
+  assert( slack>=0 );
+  for(g=groups-1; g>0; g--){
+    int gap = slack*g/groups;
+    int len = 0;
+    for(i=32*g; i<MIN(n,32*g+32); i++) len += a[8+2*i];
+    if( gap ){
+      memmove(a+from-gap,a+from,len);
+      memset(a+from+len-gap,0,gap-(slack*(g-1)/groups));
+    }
+    from += len;
+    put2byte(a+8+2*(n+g-1),from-gap);
+  }
+  put2byte(a+5,get2byte(a+5)-slack*(groups-1)/groups);
+  a[0] = 0x2d;
+  p->nlStride = NG_GROUP;
+  p->nlFirst = (u16)(p->pBt->usableSize-a[8]);
+}
+
+/* A structural change used ordinary slots. Attempt to pack the final
+** image once at commit. Only unreferenced dirty pages are candidates.
+** The write cursor's temporary page is idle at this point. Do all
+** validation and copying before replacing any live bytes. */
+static SQLITE_NOINLINE void ngPack(MemPage *p){
+  int n = p->nCell, end = p->pBt->usableSize;
+  u8 *a = p->aData, *z = p->pBt->pTmpSpace;
+  int i, top = end;
+  i64 base = 0;
+  if( !z || n<16 || n>256 || p->pgno==1 || !p->intKeyLeaf
+   || p->nOverflow || a[0]!=13 || NG_LIMIT(n)+12*n>end
+   || ISAUTOVACUUM(p->pBt) || sqlite3PagerPageRefcount(p->pDbPage)
+   || !(p->pDbPage->flags & PGHDR_WRITEABLE)
+  ) return;
+  z -= 4;
+  for(i=0; i<n; i++){
+    int off = get2byteAligned(a+8+2*i);
+    u64 d;
+    CellInfo info;
+    if( off<8+2*n || off>end-12 || (a[off]&a[off+1]&128) ) return;
+    p->xParseCell(p,a+off,&info);
+    if( info.nSize<12 || info.nSize>255 || info.nLocal!=info.nPayload
+     || off+info.nSize>end
+    ) return;
+    if( i==0 ) base = info.nKey;
+    d = (u64)info.nKey - (u64)base;
+    if( info.nKey<base || d>255 || (i && d<=z[7+2*i]) ) return;
+    top -= info.nSize;
+    if( top<NG_LIMIT(n) ) return;
+    z[8+2*i] = (u8)info.nSize;
+    z[9+2*i] = (u8)d;
+    memcpy(z+top,a+off,info.nSize);
+  }
+  if( top!=8+2*n+p->nFree ) return;
+  memset(z,0,8);
+  put2byte(z+3,n);
+  put2byte(z+5,top);
+  memset(z+8+2*n,0,top-8-2*n);
+  memcpy(a,z,end);
+  memset(z,0,8);
+  p->search.nlBase = base;
+  ngSpace(p);
+}
+
+/* Promote a fixed leaf without allocating or decoding the rowids. */
+static int ngPromote(MemPage *p){
+  int i, n = p->nCell, w = p->nlStride;
+  u8 *a = p->aData;
+  if( w>255 || n>256 || get2byte(a+5)<NG_LIMIT(n)
+   || nlRankLoad(a+6+2*n)>255
+  ) return 0;
+  for(i=0; i<n; i++){
+    if( a[9+2*i] || (i && a[8+2*i]<=a[6+2*i]) ) return 0;
+  }
+  for(i=0; i<n; i++){
+    a[9+2*i] = a[8+2*i];
+    a[8+2*i] = (u8)w;
+  }
+  ngSpace(p);
+  return 1;
+}
+
+/* A resize that fits touches only one descriptor and the corresponding
+** group's payload. The caller has already journaled the original image.
+** A miss falls through to normal insert and balance handling. */
+static SQLITE_NOINLINE int ngResize(
+  MemPage *p, int idx, i64 key, const u8 *cell, int len
+){
+  int n = p->nCell, g = idx/32, last, lo, bound, off, diff;
+  u8 *a = p->aData;
+  if( idx>=n || len<12 || len>255 || len>p->maxLocal ) return 0;
+  if( p->nlStride!=NG_GROUP && !ngPromote(p) ) return 0;
+  if( (u64)key-(u64)p->search.nlBase!=a[9+2*idx] ) return 0;
+  last = MIN(n,32*(g+1))-1;
+  lo = ngOffset(p,last);
+  bound = last+1==n ? NG_LIMIT(n) : ngEnd(p,g+1);
+  diff = len-a[8+2*idx];
+  if( lo-diff<bound ) return 0;
+  off = ngOffset(p,idx);
+  if( diff ){
+    memmove(a+lo-diff,a+lo,off-lo);
+    if( diff<0 ) memset(a+lo,0,-diff);
+    if( last+1==n ) put2byte(a+5,lo-diff);
+    p->nFree -= diff;
+    a[8+2*idx] = (u8)len;
+    if( idx==0 ) p->nlFirst = (u16)(off-diff);
+  }
+  memcpy(a+off-diff,cell,len);
+  return 1;
+}
+
+/* Close the gaps before returning to ordinary slots. Each destination is
+** at or above its source. Group anchors remain intact until the end. */
+static void ngRestore(MemPage *p){
+  int i, n = p->nCell;
+  int off = p->pBt->usableSize, top = off;
+  u8 *a = p->aData;
+  for(i=0; i<n; i++){
+    int w = a[8+2*i];
+    if( (i&31)==0 ) off = ngEnd(p,i/32);
+    off -= w;
+    top -= w;
+    if( off!=top ) memmove(a+top,a+off,w);
+    put2byte(a+8+2*i,top);
+  }
+  memset(a+8+2*n,0,top-8-2*n);
+  put2byte(a+5,top);
+}
+
+/* Only the writer may move records. A partial fixed-width conversion
+** restores only the slots it changed. */
+static void ngStage(MemPage *p){
+  if( p->nCell>=16 && p->nCell<=256 && nbMode ){
+    p->nbPending = 2;
+    p->pBt->nbChanged = 1;
+  }
+}
 static void nlRestore(MemPage *p, int n, int w){
   int i, off = p->pBt->usableSize;
-  for(i=0; i<n; i++){
+  if( w==NG_GROUP ){
+    ngRestore(p);
+  }else for(i=0; i<n; i++){
     off -= w;
     put2byte(p->aCellIdx+2*i,off);
   }
@@ -2517,7 +2806,10 @@ static void nlRestore(MemPage *p, int n, int w){
 }
 static SQLITE_NOINLINE int nlEdit(MemPage *p){
   int rc = sqlite3PagerWrite(p->pDbPage);
-  if( rc==SQLITE_OK ) nlRestore(p,p->nCell,p->nlStride);
+  if( rc==SQLITE_OK ){
+    nlRestore(p,p->nCell,p->nlStride);
+    ngStage(p);
+  }
   return rc;
 }
 
@@ -2534,7 +2826,10 @@ static SQLITE_NOINLINE void nlSeal(MemPage *p){
    || (p->pDbPage->flags&PGHDR_WRITEABLE)==0
   ) return;
   w = end-get2byteAligned(slot);
-  if( w<12 || end-w*n<8+2*n || get2byte(a+5)!=end-w*n ) return;
+  if( w<12 || w>(end-8)/n-2 || get2byte(a+5)!=end-w*n ){
+    ngStage(p);
+    return;
+  }
   off = end;
   for(i=0; i<n; i++,slot+=2){
     const u8 *z;
@@ -2563,6 +2858,9 @@ static SQLITE_NOINLINE void nlSeal(MemPage *p){
   return;
 fallback:
   nlRestore(p,i,w);
+  if( get2byte(a+5)!=end-w*n || i==0 || off!=get2byteAligned(slot) ){
+    ngStage(p);
+  }
 }
 
 static SQLITE_INLINE int nlSeek(BtCursor *cur, MemPage *p, i64 key, int *res){
@@ -2570,11 +2868,12 @@ static SQLITE_INLINE int nlSeek(BtCursor *cur, MemPage *p, i64 key, int *res){
   u64 q = (u64)key-(u64)p->search.nlBase;
   cur->info.nSize = 0;
   if( key>=p->search.nlBase ){
-    i = q>65535 ? n : nlRank(p->aCellIdx,n,(unsigned)q);
+    int shift = p->nlStride==NG_GROUP ? 8 : 0;
+    i = q>(65535u>>shift) ? n : nlRank(p->aCellIdx,n,(unsigned)q<<shift);
     if( i==n ){
       i--;
       cmp = -1;
-    }else if( nlRankLoad(p->aCellIdx+2*i)==q ){
+    }else if( (nlRankLoad(p->aCellIdx+2*i)>>shift)==q ){
       cur->curFlags |= BTCF_ValidNKey;
       cur->info.nKey = key;
       cmp = 0;
@@ -2602,7 +2901,7 @@ static int decodeFlags(MemPage *pPage, int flagByte){
   pPage->nbWidth = 0;
   pPage->nbPending = 0;
   pPage->nlStride = 0;
-  if( flagByte==0x1d ){
+  if( flagByte==0x1d || flagByte==0x2d ){
     if( pPage->pgno==1 || ISAUTOVACUUM(pBt) ) return SQLITE_CORRUPT_PAGE(pPage);
     flagByte = 13;
   }
@@ -2787,7 +3086,7 @@ static SQLITE_NOINLINE int btreeCellSizeCheck(MemPage *pPage){
     }
     sz = pPage->xCellSize(pPage, &data[pc]);
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-    if( pPage->nlStride && sz!=pPage->nlStride ){
+    if( pPage->nlStride && sz!=nlSize(pPage,i) ){
       pPage->isInit = 0;
       return SQLITE_CORRUPT_PAGE(pPage);
     }
@@ -2857,6 +3156,11 @@ static int btreeInitPage(MemPage *pPage){
   }
   testcase( pPage->nCell==MX_CELL(pBt) );
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( data[0]==0x2d ){
+    int rc = ngInit(pPage);
+    if( rc==SQLITE_OK ) pPage->isInit = 1;
+    return rc;
+  }
   if( data[0]==0x1d && nlInit(pPage) ) return SQLITE_CORRUPT_PAGE(pPage);
 #endif
   /* EVIDENCE-OF: R-24089-57979 If a page contains no cells (which is only
@@ -6524,7 +6828,13 @@ int sqlite3BtreeTableMoveto(
       NB_INC(7);
       return nlSeek(pCur,pPage,intKey,pRes);
     }
-    if( !pPage->leaf ){ NB_INC(3); }
+    if( !pPage->leaf ){
+      NB_INC(3);
+      if( pPage->nbPending==3 && (pCur->curFlags & BTCF_WriteFlag) ){
+        lwr = nbProbe(pPage,intKey);
+        goto moveto_table_next_layer;
+      }
+    }
 #endif
     assert( biasRight==0 || biasRight==1 );
     idx = upr>>(1-biasRight); /* idx = biasRight ? upr : (lwr+upr)/2; */
@@ -10284,12 +10594,6 @@ int sqlite3BtreeInsert(
   pPage = pCur->pPage;
   assert( pPage->intKey || pX->nKey>=0 || (flags & BTREE_PREFORMAT) );
   assert( pPage->leaf || !pPage->intKey );
-#ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  if( pPage->nlStride ){
-    rc = nlEdit(pPage);
-    if( rc ) return rc;
-  }
-#endif
   if( pPage->nFree<0 ){
     if( NEVER(pCur->eState>CURSOR_INVALID) ){
      /* ^^^^^--- due to the moveToRoot() call above */
@@ -10331,6 +10635,18 @@ int sqlite3BtreeInsert(
   assert( szNew <= MX_CELL_SIZE(p->pBt) );
   idx = pCur->ix;
   pCur->info.nSize = 0;
+#ifdef SQLITE_ENABLE_NATIVE_BRANCH
+  if( pPage->nlStride ){
+    rc = sqlite3PagerWrite(pPage->pDbPage);
+    if( rc ) return rc;
+    if( loc==0 && !(flags & BTREE_PREFORMAT)
+     && (u64)pX->nData+pX->nZero<=pPage->maxLocal
+     && ngResize(pPage,idx,pX->nKey,newCell,szNew)
+    ) return SQLITE_OK;
+    nlRestore(pPage,pPage->nCell,pPage->nlStride);
+    ngStage(pPage);
+  }
+#endif
   if( loc==0 ){
     CellInfo info;
     assert( idx>=0 );
@@ -10694,7 +11010,10 @@ int sqlite3BtreeDelete(BtCursor *pCur, u8 flags){
     BTREE_CLEAR_CELL(rc, pPage, pCell, info);
   }
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  if( pPage->nlStride ) nlRestore(pPage,pPage->nCell,pPage->nlStride);
+  if( pPage->nlStride ){
+    nlRestore(pPage,pPage->nCell,pPage->nlStride);
+    ngStage(pPage);
+  }
 #endif
   dropCell(pPage, iCellIdx, info.nSize, &rc);
   if( rc ) return rc;
@@ -11703,8 +12022,8 @@ static int checkTreePage(
     goto end_of_check;
   }
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-  if( pPage->nbWidth ){
-    /* Contiguous columns were bounds-checked by btreeInitPage(). */
+  if( pPage->nbWidth || pPage->nlStride==NG_GROUP ){
+    /* btreeInitPage verified contiguous columns or all group bounds. */
     doCoverageCheck = 0;
   }else
 #endif
@@ -11784,9 +12103,10 @@ static int checkTreePage(
     pCell = &data[pc];
     pPage->xParseCell(pPage, pCell, &info);
 #ifdef SQLITE_ENABLE_NATIVE_BRANCH
-    if( pPage->nlStride && (info.nSize!=pPage->nlStride
+    if( pPage->nlStride && (info.nSize!=nlSize(pPage,i)
        || info.nPayload!=info.nLocal || info.nKey<pPage->search.nlBase
-       || (u64)info.nKey-(u64)pPage->search.nlBase!=nlRankLoad(pCellIdx+2)) ){
+       || (u64)info.nKey-(u64)pPage->search.nlBase!=
+             (nlRankLoad(pCellIdx+2)>>(pPage->nlStride==NG_GROUP ? 8 : 0))) ){
       checkAppendMsg(pCheck, "Native leaf key or record mismatch");
       doCoverageCheck = 0;
       continue;
