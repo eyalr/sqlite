@@ -130,8 +130,8 @@ x and decodes z during one forward pass. It still reads every record and
 walks the header through z. The third query reads the cached y and z
 vectors directly, even though no earlier query used that pair. Reversing
 the roles of a column, changing the comparison or using a column twice
-also works. Only the inputs are cached. Each query evaluates the predicate
-and aggregate again.
+also works. The cache holds input blocks and their summaries. Each
+query evaluates its own predicate against the current snapshot.
 
 Each vector is keyed by table root, physical column number and numeric
 representation. Blocks from different columns cover the same input rows.
@@ -149,14 +149,15 @@ use eight bytes. Integer SIMD filters sign-extend narrow inputs in
 registers before comparing or summing. Portable C and SIMD tail loops
 read the same signed values. Ungrouped pairs use full-width vectors.
 
-A shared scan combines the two NULL masks before reduction. SIMD kernels
-mask out inactive lanes and the portable path tests the same bits. Mixed
-integer and REAL queries keep each input in its own type in both the
-shared and paired layouts. Compare a signed integer with a floating
-point bound by converting the operand in registers. The conversion
-is exact for every supported integer. A REAL predicate over an integer
-SUM uses its mask to select integer addends directly. REAL sums still
-visit selected values in input order for compensated addition.
+When a block needs a row scan, combine the two NULL masks first.
+SIMD kernels mask out inactive lanes and the portable path tests the
+same bits. Mixed integer and REAL queries keep each input in its own
+type in both the shared and paired layouts. Compare a signed integer
+with a floating-point bound by converting the operand in registers.
+The conversion is exact for every supported integer. A REAL predicate
+over an integer SUM uses its mask to select integer addends directly.
+REAL sums still visit selected values in input order for compensated
+addition.
 Grouped scans compute the range and any remainders from the raw vector
 without modifying it. That extra work can make repeated grouping slower
 than the pair layout. Any NULL group input still requires the sorter.
@@ -167,6 +168,51 @@ New columns stay private until the complete scan has succeeded. Interrupts,
 unsupported values, allocation failures and size limits cannot publish a
 partial column. An unsupported projection can be remembered separately
 without marking its individual inputs unusable for other projections.
+
+## Filtered SUM and COUNT
+
+Each retained numeric block has a range, a non-NULL count and, for
+integer addends, a signed 64-bit total. In a pair the range describes
+the predicate input. The count and total cover the rows surviving NULL
+removal from both inputs. A shared column stores its own range, count
+and total so it can serve in either role. Its integer range also
+determines whether the values fit in 16 bits. NULL placeholders contain
+zero. They can widen the range but never affect the sum or count.
+
+The original scan validates every row. Shared columns are summarized
+when copied from the decode buffer and use the summaries on full hits.
+A retained pair can use its summary as soon as it is built. Streaming
+without retention does not need summaries. Changing the bound or the
+operator does not invalidate a summary.
+
+* Check the normalized comparison against both ends of the range.
+  For equality a bound inside the range may be absent. Only a constant
+  range at the bound proves that every value equals it. Invert a
+  decision only when it is conclusive.
+* Skip a block if no value can match. If all values match, use the
+  count or integer total when it covers exactly the contributing rows.
+  A shared filter with NULLs can discard rows from a different addend
+  column. In that case use the row kernel to honor both NULL masks.
+  COUNT(*) needs only the predicate column.
+* Scan the remaining blocks with the ordinary column kernels. This
+  includes every potentially contributing block of a REAL sum. Never
+  merge floating-point subtotals. An empty selection still produces
+  NULL for SUM and zero for COUNT.
+
+A single aggregate with FILTER can compile to the same eligible loop
+as a WHERE comparison. For example, these two queries can share the
+same blocks.
+
+```sql
+SELECT sum(y) FROM t WHERE x < 100;
+SELECT sum(y) FILTER (WHERE x >= 200) FROM t;
+```
+
+The VDBE still requires the original loop shape. Ordered or clustered
+values often give a conclusive decision. If nearly every block spans
+the bound, checking the range adds work. Summaries share the lifetime
+and memory limit of the cached values. Logical scan counts, row limits
+and interrupt checks still include blocks skipped by the kernels.
 
 ## Exact packed group totals
 
@@ -338,8 +384,8 @@ stream use the pair layout directly. A zero limit always streams.
 
 Size the retention budget per connection. For example, on a 64-bit
 build with a 32 KiB L1 data cache, two dense integer columns of
-1,000,003 small values use 4,046,908 retained bytes. This includes
-977 headers of 24 bytes per column. Sixteen independent readers would
+1,000,003 small values use 4,078,172 retained bytes. This includes
+977 headers of 40 bytes per column. Sixteen independent readers would
 retain about 62 MiB for those columns in addition to their page caches.
 Use `PRAGMA column_scan_stats` to check actual retained bytes. For a
 pool with little repeated work, end each read transaction promptly
@@ -381,7 +427,7 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | fallbacks | Speculative attempts abandoned for ordinary execution |
 | bytes | Currently retained block bytes |
 | batch_rows | Target input rows per block in the latest attempt |
-| kernel | Last selected kernel, scalar, avx2 or avx512f |
+| kernel | Selected row kernel, even when summaries answer every block |
 | entries | Occupied slots, including negative entries |
 | evictions | Entries displaced by slot or byte pressure |
 | grouped | Successful grouped scans |
@@ -419,7 +465,8 @@ Possible decisions include `size`, `rejected`, `negative`, `budget`,
 previous decision in place. A probe rejection is separate from a fallback
 after packing has started.
 
-FULLSCAN_STEP counts logical steps. VM_STEP counts executed opcodes.
+The kernel names are scalar, avx2 and avx512f. FULLSCAN_STEP counts
+logical steps. VM_STEP counts executed opcodes.
 EXPLAIN QUERY PLAN describes the ordinary plan, including a possible
 sorter. Use the counters to check which path actually ran.
 

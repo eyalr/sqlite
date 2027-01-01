@@ -40,6 +40,9 @@ typedef struct ColumnGroups ColumnGroups;
 typedef struct ColumnProjection ColumnProjection;
 typedef struct ColumnList ColumnList;
 
+typedef union ColumnValue ColumnValue;
+union ColumnValue { int i; double r; };
+
 /* Keep each new list private until all inputs have been validated. */
 struct ColumnList {
   ColumnBlock *pFirst, *pLast;
@@ -60,7 +63,8 @@ struct ColumnBlock {
   u16 nPair;                 /* At most 16384 values per block */
   u8 isShort;                /* Signed 16-bit shared integers */
   u8 hasMask;                /* The data begins with a NULL bitmap */
-  int iMin, iMax;             /* Key range for a grouped block */
+  ColumnValue lo, hi;        /* Range of the filter input or group key */
+  i64 iSum;                  /* Exact total of integer addends */
 };
 #define COLUMN_HEADER ROUND8(sizeof(ColumnBlock))
 #define COLUMN_DATA(b) ((void*)((u8*)(b)+COLUMN_HEADER))
@@ -120,13 +124,18 @@ static void *columnAlloc(int sz){
   return p;
 }
 
+/* A group range is empty until the first key arrives. */
+static void columnReset(ColumnBlock *b){
+  memset(b,0,sizeof(*b));
+  b->lo.i = INT_MAX;
+  b->hi.i = INT_MIN;
+}
+
 /* Append blocks in B-tree order. */
 static ColumnBlock *columnAppend(ColumnList *p, int sz){
   ColumnBlock *b = columnAlloc(sz);
   if( b ){
-    memset(b,0,COLUMN_HEADER);
-    b->iMin = INT_MAX;
-    b->iMax = INT_MIN;
+    columnReset(b);
     if( p->pLast ){
       p->pLast->pNext = b;
     }else{
@@ -683,6 +692,7 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
         if( q->iBound==INT_MAX ) return 0;
         q->iBound++;
       }
+      q->rBound = q->iBound;
     }
   }
   return 1;
@@ -692,9 +702,6 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
 ** Read a numeric field directly into its native vector width. Use
 ** SQLite's general decoder for wide integers and floating point.
 */
-typedef union ColumnValue ColumnValue;
-union ColumnValue { int i; double r; };
-
 static SQLITE_INLINE int columnRead(
   const u8 *z, int t, int real, ColumnValue *v
 ){
@@ -777,8 +784,8 @@ static SQLITE_INLINE void columnGroupAdd(
   ColumnBlock *b, u64 *a, int mod, int key, int value
 ){
   if( mod ) key %= mod;
-  if( b->iMin>key ) b->iMin = key;
-  if( b->iMax<key ) b->iMax = key;
+  if( b->lo.i>key ) b->lo.i = key;
+  if( b->hi.i<key ) b->hi.i = key;
   if( a ){
     u64 biased = (u32)value ^ 0x80000000u;
     a[(u32)key % COLUMN_NGROUP] += (biased<<16) + 1;
@@ -899,8 +906,7 @@ static int columnProbe(BtCursor *c, ColumnQuery *q, i64 nEst){
   ColumnBlock b;
   i64 first = sqlite3BtreeIntegerKey(c);
   int rc, res;
-  b.iMin = INT_MAX;
-  b.iMax = INT_MIN;
+  columnReset(&b);
   if( !columnSample(c,q,&b) ) return SQLITE_DONE;
   rc = sqlite3BtreeLast(c,&res);
   if( rc ) return rc;
@@ -919,7 +925,7 @@ static int columnProbe(BtCursor *c, ColumnQuery *q, i64 nEst){
       }
     }
   }
-  if( q->pGroup && (i64)b.iMax-b.iMin>=COLUMN_NGROUP ){
+  if( q->pGroup && (i64)b.hi.i-b.lo.i>=COLUMN_NGROUP ){
     return SQLITE_DONE;
   }
   rc = sqlite3BtreeFirst(c,&res);
@@ -987,8 +993,8 @@ static int columnMerge(ColumnQuery *q, ColumnBlock *b, const u64 *a){
   ColumnGroups *g = q->pGroup;
   int j;
   assert( b->nRow>0 && b->nRow<=16384 );
-  if( g->iMin>b->iMin ) g->iMin = b->iMin;
-  if( g->iMax<b->iMax ) g->iMax = b->iMax;
+  if( g->iMin>b->lo.i ) g->iMin = b->lo.i;
+  if( g->iMax<b->hi.i ) g->iMax = b->hi.i;
   if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
   for(j=0; j<COLUMN_NGROUP; j++){
     if( a[j] ){
@@ -1060,10 +1066,79 @@ static int columnInputs(
 }
 
 /*
-** Retain only populated rows and omit empty NULL masks. Narrow an
-** integer vector only if every value lies in [-32768,32767]. Adding
-** 32768 in unsigned arithmetic maps this interval onto [0,65535].
+** Summarize a pair of dense vectors, or a single shared column (x==y).
+** NULL placeholders are zero. They leave the sum unchanged and can
+** only widen the range. Keep this pass separate from record decoding
+** so the compiler can vectorize the integer reductions.
 */
+static void columnSummary(
+  ColumnBlock *b, const void *x, const void *y, int n, int flags
+){
+  int i;
+  if( flags & COLUMN_REAL_X ){
+    const double *a = x;
+    double lo = a[0], hi = a[0];
+    for(i=1; i<n; i++){
+      if( a[i]<lo ) lo = a[i];
+      if( a[i]>hi ) hi = a[i];
+    }
+    b->lo.r = lo;
+    b->hi.r = hi;
+  }else{
+    const int *a = x;
+    int lo = INT_MAX, hi = INT_MIN;
+    for(i=0; i<n; i++){
+      if( a[i]<lo ) lo = a[i];
+      if( a[i]>hi ) hi = a[i];
+    }
+    b->lo.i = lo;
+    b->hi.i = hi;
+  }
+  if( !(flags & COLUMN_REAL_Y) ){
+    const int *a = y;
+    i64 sum = 0;
+    for(i=0; i<n; i++) sum += a[i];
+    b->iSum = sum;
+  }
+}
+
+/*
+** Return true if the block is finished. A range containing the bound
+** does not prove equality. For a full match, y must already exclude
+** every row where x is NULL. Pairs and single inputs have x==y.
+** Always visit selected REAL addends in their original order.
+*/
+static int columnReduce(ColumnQuery *q, ColumnBlock *x, ColumnBlock *y){
+  assert( x->nPair && y->nPair );
+  if( !q->bAll ){
+    double lo = (q->flags & COLUMN_REAL_X) ? x->lo.r : x->lo.i;
+    double hi = (q->flags & COLUMN_REAL_X) ? x->hi.r : x->hi.i;
+    double v = q->rBound;
+    int any, all;
+    if( q->bEq ){
+      any = lo<=v && v<=hi;
+      all = lo==v && hi==v;
+    }else if( q->bReverse ){
+      any = v<hi;
+      all = v<lo;
+    }else{
+      any = lo<v;
+      all = hi<v;
+    }
+    if( any!=all ) return 0;
+    if( !(all ^ q->bInvert) ) return 1;
+  }
+  if( x!=y && x->nPair!=x->nRow ) return 0;
+  if( q->bSum ){
+    if( q->flags & COLUMN_REAL_Y ) return 0;
+    q->iSum += y->iSum;
+  }
+  q->nMatch += y->nPair;
+  return 1;
+}
+
+/* Retain only populated rows and omit empty NULL masks. Use the
+** integer range to choose the narrowest lossless storage width. */
 static int columnStore(
   sqlite3 *db, ColumnInput *p, ColumnBlock *src, int nNew,
   int nPinned, int *pnByte
@@ -1076,10 +1151,11 @@ static int columnStore(
   const int *a = (const int*)data;
   int width = p->real ? sizeof(double) : sizeof(int);
   int i, sz;
-  if( !p->real && src->nPair ){
-    u32 bits = 0;
-    for(i=0; i<n; i++) bits |= (u32)a[i] + 32768;
-    if( bits<=65535 ) width = sizeof(i16);
+  if( src->nPair ){
+    columnSummary(src,data,data,n,p->real ? COLUMN_REAL : 0);
+    if( !p->real && src->lo.i>=-32768 && src->hi.i<=32767 ){
+      width = sizeof(i16);
+    }
   }
   sz = COLUMN_HEADER + (src->nPair ? mask + n*width : 0);
   if( sz>COLUMN_LIMIT-nPinned-*pnByte ) return 0;
@@ -1087,8 +1163,8 @@ static int columnStore(
   columnMakeRoom(db,*pnByte,nNew);
   b = columnAppend(&p->list,sz);
   if( !b ) return 0;
-  b->nRow = n;
-  b->nPair = src->nPair;
+  assert( src->pNext==0 );
+  *b = *src;
   if( !b->nPair ) return 1;
   b->hasMask = mask!=0;
   b->isShort = width==sizeof(i16);
@@ -1105,7 +1181,8 @@ static int columnStore(
 /* Read shared columns at their stored widths. The union of the NULL
 ** masks, if needed, lives only until the end of the current block. */
 static int columnApply(
-  ColumnQuery *q, ColumnBlock *x, ColumnBlock *y, int prefix, u8 *tmp
+  ColumnQuery *q, ColumnBlock *x, ColumnBlock *y, int prefix, u8 *tmp,
+  int hit
 ){
   int n = x->nRow;
   u8 *vx = COLUMN_DATA(x);
@@ -1115,13 +1192,13 @@ static int columnApply(
   int i;
   if( n!=y->nRow || (q->pGroup && (mx || my)) ) return 0;
   if( !x->nPair || !y->nPair ) return 1;
+  if( hit && !q->pGroup && columnReduce(q,x,y) ) return 1;
   if( x->hasMask ) vx += prefix;
   if( y->hasMask ) vy += prefix;
   if( q->pGroup ){
     ColumnBlock b;
     u64 a[COLUMN_NGROUP] = {0};
-    b.iMin = INT_MAX;
-    b.iMax = INT_MIN;
+    columnReset(&b);
     b.nRow = n;
     for(i=0; i<n; i++){
       int k = columnInt(vx,i,x->isShort);
@@ -1153,7 +1230,7 @@ static int columnShared(
 ){
   BtCursor *c = cur->uc.pCursor;
   ColumnQuery load;
-  ColumnBlock *buf[2], *b[2];
+  ColumnBlock *b[2];
   int nBatch = db->colScan.nBatch;
   int prefix = ROUND8(nBatch/8);
   int stride = COLUMN_HEADER + prefix + nBatch*sizeof(double);
@@ -1166,8 +1243,6 @@ static int columnShared(
   ** the union of two NULL masks when both are present. */
   mem = columnAlloc(nNew*stride + prefix);
   if( !mem ) return SQLITE_OK;
-  buf[0] = (ColumnBlock*)mem;
-  buf[1] = (ColumnBlock*)(mem + (nNew==2 ? stride : 0));
   if( nNew==1 ) columnInputKey(&load,&a[first]);
   do{
     if( AtomicLoad(&db->u1.isInterrupted) ){
@@ -1176,7 +1251,7 @@ static int columnShared(
     }
     for(i=0; i<nInput; i++){
       if( a[i].isNew ){
-        b[i] = buf[i];
+        b[i] = (ColumnBlock*)(mem + (i-first)*stride);
         memset(b[i],0,COLUMN_HEADER+prefix);
         b[i]->hasMask = 1;
       }else{
@@ -1195,7 +1270,7 @@ static int columnShared(
       rc = SQLITE_DONE;
     }
     if( *pnRow>INT_MAX-b[0]->nRow
-     || !columnApply(q,b[0],b[1],prefix,mem+nNew*stride)
+     || !columnApply(q,b[0],b[1],prefix,mem+nNew*stride,!nNew)
     ) goto shared_reject;
     *pnRow += b[0]->nRow;
     for(i=0; i<nInput && retain; i++){
@@ -1364,10 +1439,7 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
         if( !retain && list.pFirst ){
           b = list.pFirst;
           columnFree(b->pNext);
-          b->pNext = 0;
-          b->nPair = b->nRow = 0;
-          b->iMin = INT_MAX;
-          b->iMax = INT_MIN;
+          columnReset(b);
         }else{
           b = columnAppend(&list,sz);
           if( !b ) goto scan_failed;
@@ -1380,9 +1452,11 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
       if( nRow>INT_MAX-b->nRow ) goto unsupported;
       if( q.pGroup ){
         if( !columnMerge(&q,b,COLUMN_DATA(b)) ) goto unsupported;
-      }else{
-        u8 *a = COLUMN_DATA(b);
-        columnRun(&q,a,a+db->colScan.nInt*sizeof(int),b->nPair);
+      }else if( b->nPair ){
+        u8 *x = COLUMN_DATA(b);
+        u8 *y = x + db->colScan.nInt*sizeof(int);
+        if( !hit && retain ) columnSummary(b,x,y,b->nPair,q.flags);
+        if( !retain || !columnReduce(&q,b,b) ) columnRun(&q,x,y,b->nPair);
       }
       nRow += b->nRow;
       b = b->pNext;

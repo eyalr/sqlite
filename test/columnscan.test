@@ -928,7 +928,7 @@ do_test 15.1 {
   set n [lindex $st 5]
   set blocks [expr {(16384+$n-1)/$n}]
   set size [lindex $st 4]
-  list [lindex $st 7] [expr {$size>=2*256*$blocks && $size<=2*288*$blocks}]
+  list [lindex $st 7] [expr {$size>=2*256*$blocks && $size<=2*296*$blocks}]
 } {2 1}
 
 # COUNT(*) and SUM of the original key share a block, even when
@@ -974,4 +974,75 @@ do_execsql_test 15.12 {
 } {0 0 1 35184372072448}
 do_test 15.13 {lindex [colstats] 17} hit
 do_execsql_test 15.14 {COMMIT; PRAGMA integrity_check} ok
+
+# Reuse the same blocks with different comparisons. Include constant
+# runs, a gap inside a range, independent NULLs and a short last block.
+do_execsql_test 16.0 {
+  CREATE TABLE spans(x INT,y INT,z INT,r REAL,v REAL);
+  WITH RECURSIVE s(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM s WHERE i<4*$n+6
+  )
+  INSERT INTO spans SELECT
+    CASE WHEN i<2*$n THEN -3 WHEN i<3*$n THEN 1+2*(i%2) ELSE 5 END,
+    CASE WHEN i%7 THEN
+      CASE i%2 WHEN 0 THEN 2147483647 ELSE -2147483648 END END,
+    CASE WHEN i%3 THEN 2 END, (i-$n)/2.0,
+    CASE i%3 WHEN 0 THEN 1e24 WHEN 1 THEN 1.0 ELSE -1e24 END FROM s;
+} {}
+
+foreach shared {0 1} {
+  db eval "PRAGMA column_scan_shared=$shared"
+  set i 0
+  foreach query {
+    {sum(y) WHERE x<-3}
+    {sum(y) WHERE x<=-3}
+    {sum(y) WHERE x>3}
+    {sum(y) WHERE x>=1}
+    {sum(y) WHERE x=2}
+    {sum(y) WHERE x!=2}
+    {sum(y) WHERE x=5}
+    {count(y) WHERE x<>5}
+    {count(*) WHERE x=-3}
+    {sum(y) WHERE z>=0}
+    {count(y) WHERE z<>1}
+    {count(*) WHERE z>=0}
+    {sum(z) WHERE z>=0}
+    {sum(x) WHERE y>=-2147483648}
+    {sum(y) WHERE r>0.25}
+    {sum(y) WHERE r<=-0.5}
+    {count(r) WHERE x>=-3.0}
+    {sum(v) WHERE r>=-0.5}
+    {sum(v) WHERE x<-3}
+    {sum(v) WHERE x!=-3}
+    {sum(y)}
+    {count(y)}
+  } {
+    incr i
+    do_test 16.1.$shared.$i {
+      set sql "SELECT [lindex $query 0] FROM spans [lrange $query 1 end]"
+      db eval {PRAGMA column_scan=OFF}
+      set ref [db eval $sql]
+      db eval {PRAGMA column_scan=ON; BEGIN}
+      set first [db eval $sql]
+      set again [db eval $sql]
+      set decision [lindex [colstats] 17]
+      db eval COMMIT
+      list [expr {$ref eq $first && $ref eq $again}] $decision
+    } {1 hit}
+  }
+}
+# A column first stored as a filter can later supply the total.
+do_execsql_test 16.2 {
+  BEGIN;
+  SELECT count(*) FILTER (WHERE x<0) FROM spans;
+  SELECT sum(x) FROM spans WHERE x>=5;
+  SELECT sum(x) FILTER (WHERE x>5) FROM spans;
+} [list [expr {2*$n}] [expr {5*($n+7)}] {}]
+do_test 16.3 {lindex [colstats] 17} hit
+do_execsql_test 16.4 {
+  UPDATE spans SET x=7 WHERE x=5;
+  SELECT sum(x) FROM spans WHERE x>=5;
+  ROLLBACK;
+  PRAGMA integrity_check;
+} [list [expr {7*($n+7)}] ok]
 finish_test
