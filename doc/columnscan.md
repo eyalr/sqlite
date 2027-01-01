@@ -580,6 +580,39 @@ journal or WAL processing, or the on-disk page format. It does not
 apply to index keys or WITHOUT ROWID tables. Scattered writes that
 keep evicting their target pages may see little benefit.
 
+### Finding the child of an interior table page
+
+With `column_scan=ON`, ordinary rowid seeks can use the same hint on
+reads and writes. A separator on an interior table page gives an upper
+bound on the rowids of the child to its left. The task is to find the
+first separator greater than or equal to the requested rowid, or the
+rightmost child if all separators are smaller.
+
+On a repeat visit to a page with at least 64 separators, SQLite samples
+16 evenly spaced separators including both ends. It subtracts the first
+rowid and shifts all distances by the same amount to fit in 15 bits.
+Four such values fit in a 64-bit word with one guard bit each. The
+guarded subtraction compares the query with all four samples without a
+borrow between fields. SQLite counts the smaller samples and interpolates
+between the two surrounding positions to predict a child.
+
+This borrows the packed rank operation from fusion trees. The samples
+use a common shift and can tie. Only the current page can establish
+the correct child. SQLite verifies that the preceding separator is
+strictly smaller and the following separator is at least the requested
+rowid, wherever those neighbors exist. A failed check resumes ordinary
+binary search. Three consecutive misses stop predictions for that entry
+until replacement or a change in the separator count. This can happen
+when rowids are highly skewed or the page has been rewritten.
+
+A build with `SQLITE_ENABLE_COLUMN_SCAN` reserves four entries per B-tree
+handle, 192 bytes total on the tested 64-bit build, even when the mode
+is off. These entries contain no pointers or child page numbers. Their
+contents can go stale across eviction, rollback or a change of snapshot
+without affecting the result. The hint does not apply to right-biased
+searches, index keys or WITHOUT ROWID keys. It makes no change to the
+SQL interface, disk format, ordering of writes or transaction handling.
+
 ## Hardware and counters
 
 On Linux, the two ungrouped input arrays together target half the reported L1 data

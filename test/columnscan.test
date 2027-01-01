@@ -1677,4 +1677,68 @@ do_test 26.5 {
     PRAGMA integrity_check;
   }
 } {10 ok}
+
+# A wide interior page with evenly spaced and missing keys. Compare
+# point searches and range boundaries with ordinary table seeks.
+do_test 27.1 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA page_size=4096;
+    CREATE TABLE s(k INTEGER PRIMARY KEY,v,p);
+    WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<4096)
+      INSERT INTO s SELECT 17*i,i,zeroblob(120) FROM r;
+  }
+  foreach enabled {0 1} {
+    db eval "PRAGMA column_scan=$enabled"
+    set seekResults($enabled) {}
+    for {set i 0} {$i<4096} {incr i} {
+      set k [expr {17*(1+(997*$i)%4096) + $i%3-1}]
+      lappend seekResults($enabled) [db eval {
+        SELECT v FROM s WHERE k=$k;
+        SELECT k FROM s WHERE k>=$k ORDER BY k LIMIT 1;
+        SELECT k FROM s WHERE k<$k ORDER BY k DESC LIMIT 1;
+      }]
+    }
+  }
+  expr {$seekResults(1) eq $seekResults(0)}
+} 1
+
+# Reuse a root with the same number of separators on either side of
+# a savepoint. A cached prediction must still use the current rowids.
+do_test 27.2 {
+  db eval {
+    BEGIN;
+    SAVEPOINT repopulate;
+    DELETE FROM s;
+    WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<4096)
+      INSERT INTO s SELECT 19*i,i,zeroblob(120) FROM r;
+    UPDATE s SET v=-v WHERE k IN (19,1900,19000,38000,57000,77824);
+    SELECT count(*) FROM s WHERE v<0;
+    ROLLBACK TO repopulate;
+    UPDATE s SET v=-v WHERE k IN (17,1700,17000,34000,51000,69632);
+    RELEASE repopulate;
+    COMMIT;
+    SELECT k FROM s WHERE v<0 ORDER BY k;
+    PRAGMA integrity_check;
+  }
+} {6 17 1700 17000 34000 51000 69632 ok}
+
+# Large gaps and groups of very close keys produce tied sketches.
+do_test 27.3 {
+  db eval {
+    DELETE FROM s;
+    WITH RECURSIVE r(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM r WHERE i<4095)
+      INSERT INTO s SELECT CASE WHEN i<512 THEN -9223372036854775808+i
+                                WHEN i>=3584 THEN 9223372036854775807-(4095-i)
+                                ELSE i-2048 END,i,zeroblob(120) FROM r;
+    UPDATE s SET v=-1 WHERE k IN
+      (-9223372036854775808,-9223372036854775297,-2500,-1536,-1,0,1,
+       1535,1536,9223372036854775296,9223372036854775807);
+    SELECT count(*) FROM s WHERE v=-1;
+    SELECT v FROM s WHERE k IN (-9223372036854775807,2,9223372036854775806)
+     ORDER BY k;
+    PRAGMA integrity_check;
+  }
+} {9 1 2050 4094 ok}
 finish_test

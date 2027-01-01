@@ -355,6 +355,16 @@ struct Btree {
   int wantToLock;    /* Number of nested calls to sqlite3BtreeEnter() */
   int nBackup;       /* Number of backup operations reading this btree */
   u32 iBDataVersion; /* Combines with pBt->pPager->iDataVersion */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  struct RowidSketch {
+    u16 a[16];       /* Guarded samples of interior separator keys */
+    i64 base;        /* First separator at sampling time */
+    Pgno pgno;       /* Page number (hints only, never page pointers) */
+    u16 nCell;       /* Separator count */
+    u8 shift;        /* Bits dropped from distances, or 64 if cold */
+    u8 miss;         /* Consecutive incorrect predictions */
+  } aSketch[4];
+#endif
   Btree *pNext;      /* List of other sharable Btrees from the same db */
   Btree *pPrev;      /* Back pointer of the same list */
 #ifdef SQLITE_DEBUG

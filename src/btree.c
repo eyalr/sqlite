@@ -5919,6 +5919,82 @@ int sqlite3BtreeLast(BtCursor *pCur, int *pRes){
   return btreeLast(pCur, pRes);
 }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+/*
+** Predict the child of a frequently searched interior table page. Sample
+** 16 evenly spaced separators, truncating distances from the first key
+** to their high 15 bits. Unsigned distances cover the full rowid domain.
+*/
+static int btreeRowidChild(Btree *p, MemPage *pPage, i64 key){
+  const u64 guard = 0x8000800080008000ULL;
+  const u64 ones = 0x0001000100010001ULL;
+  struct RowidSketch *s = &p->aSketch[pPage->pgno & 3];
+  int last = pPage->nCell-1;
+  int i, r;
+  u64 x;
+
+  if( s->pgno!=pPage->pgno || s->nCell!=pPage->nCell ){
+    s->pgno = pPage->pgno;
+    s->nCell = pPage->nCell;
+    s->shift = 64;  /* Wait for a second visit before sampling */
+    return -1;
+  }
+  if( s->shift==64 ){
+    s->base = sqlite3VarintValue(findCellPastPtr(pPage,0));
+    x = (u64)sqlite3VarintValue(findCellPastPtr(pPage,last)) - (u64)s->base;
+    s->shift = 0;
+    while( x>0x7fff ){ x >>= 1; s->shift++; }
+    for(i=0; i<16; i++){
+      int k = i*last/15;
+      x = (u64)sqlite3VarintValue(findCellPastPtr(pPage,k)) - (u64)s->base;
+      s->a[i] = (u16)(0x8000 | (x>>s->shift));
+    }
+    s->miss = 0;
+  }
+  if( s->miss>=3 ) return -1;
+
+  /* Subtraction clears a guard iff the sample is smaller than the query.
+  ** No lane borrows. Sum the flags horizontally for a rank in 0..16. */
+  x = key<s->base ? 0 : ((u64)key-(u64)s->base)>>s->shift;
+  i = last+1;
+  if( x<=0x7fff ){
+    u64 sum = 0;
+    u64 query = x*ones;
+    for(i=0; i<16; i+=4){
+      u64 a;
+      memcpy(&a, &s->a[i], sizeof(a));
+      sum += (~(a-query) & guard)>>15;
+    }
+    r = (int)((sum*ones)>>48);
+
+    /* Interpolate between samples r-1 and r. The first possible child
+    ** follows the lower sample. Check the interval before dividing, even
+    ** if the page was corrupt when sampled. */
+    i = r==0 ? 0 : last+1;
+    if( r>0 && r<16 ){
+      int lo = (r-1)*last/15;
+      int hi = r*last/15;
+      int d = s->a[r]-s->a[r-1];
+      int offset = (int)x + 0x8000 - s->a[r-1];
+      if( offset<=0 || offset>d ) return -1;
+      i = lo + 1 + (offset-1)*(hi-lo)/d;
+    }
+  }
+
+  /* Only the live separators can establish the lower bound. This also
+  ** handles stale samples after a rollback or reuse of the page number.
+  ** Stop predicting after repeated misses on irregularly spaced keys. */
+  if( (i==0 || sqlite3VarintValue(findCellPastPtr(pPage,i-1))<key)
+   && (i>last || sqlite3VarintValue(findCellPastPtr(pPage,i))>=key)
+  ){
+    s->miss = 0;
+    return i;
+  }
+  s->miss++;
+  return -1;
+}
+#endif
+
 /* Move the cursor so that it points to an entry in a table (a.k.a INTKEY)
 ** table near the key intKey.   Return a success code.
 **
@@ -5950,8 +6026,9 @@ int sqlite3BtreeTableMoveto(
 ){
   int rc;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  int useHint = (pCur->curFlags & BTCF_WriteFlag)!=0 && !biasRight
-             && (pCur->pBtree->db->flags & SQLITE_ColumnScan)!=0;
+  int useSketch = !biasRight
+               && (pCur->pBtree->db->flags & SQLITE_ColumnScan)!=0;
+  int useHint = useSketch && (pCur->curFlags & BTCF_WriteFlag)!=0;
 #endif
 
   assert( cursorOwnsBtShared(pCur) );
@@ -6049,6 +6126,13 @@ int sqlite3BtreeTableMoveto(
     assert( biasRight==0 || biasRight==1 );
     idx = upr>>(1-biasRight); /* idx = biasRight ? upr : (lwr+upr)/2; */
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
+    if( useSketch && !pPage->leaf && pPage->nCell>=64 ){
+      int i = btreeRowidChild(pCur->pBtree, pPage, intKey);
+      if( i>=0 ){
+        lwr = i;
+        goto moveto_table_next_layer;
+      }
+    }
     /* On dense leaves a previous cursor's rowid minus its slot predicts
     ** the slot for this rowid. A stale hint only changes the first probe
     ** of the binary search. Unsigned subtraction permits wraparound. */
