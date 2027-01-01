@@ -1206,4 +1206,35 @@ do_test 19.2 {
   db eval COMMIT
   list [expr {$result eq $ref}] [lindex $stats 17] [lindex $stats 4]
 } {1 fallback 0}
+
+# Combine a count and a signed sum in the same reduction. Include blocks
+# with negative totals, a cancelling pair, NULLs and a 15-row tail.
+do_execsql_test 20.0 {
+  CREATE TABLE packs(k INT,y INT);
+  WITH RECURSIVE seq(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<4*$n+14
+  ) INSERT INTO packs SELECT i%16, CASE i/$n
+      WHEN 0 THEN -32768
+      WHEN 1 THEN 32767
+      WHEN 2 THEN CASE i%2 WHEN 0 THEN -17 ELSE 17 END
+      WHEN 3 THEN CASE WHEN i%3 THEN i%101-70 END
+      ELSE i%23-11 END FROM seq;
+} {}
+set terms {}
+foreach {fn bound} {sum 1 count 1 sum 2 count 2 sum 9 count 9 sum 15 count 15} {
+  lappend terms "${fn}(y) FILTER (WHERE k<$bound)"
+  set width [llength $terms]
+  if {$width<2} continue
+  do_test 20.1.$width {
+    set sql "SELECT [join $terms ,] FROM packs"
+    db eval {PRAGMA column_scan=OFF}
+    set ref [db eval $sql]
+    db eval {PRAGMA column_scan=ON; BEGIN}
+    set first [db eval $sql]
+    set again [db eval $sql]
+    set decision [lindex [colstats] 17]
+    db eval COMMIT
+    list [expr {$ref eq $first && $ref eq $again}] $decision
+  } {1 hit}
+}
 finish_test

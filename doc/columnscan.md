@@ -279,6 +279,19 @@ carry into the sum. Scalar code processes the remaining rows.
   bits. Restore L times the filter's vector match count in 64 bits
   before processing the scalar tail.
 
+V18 combines each filter's count and sum in one horizontal reduction.
+Extract the sixteen counts and signed or unsigned subtotals. Interleave
+them in 64-bit words with the count in the low half. Add the two sets
+of eight pairs, then sum those eight words. The total count cannot
+exceed 16 times 255, so it cannot carry into the high half. Even the
+largest possible sum of sixteen unsigned 24-bit subtotals is below
+2^28. Read the high half as a signed value to preserve negative sums.
+Apply the minimum correction for wider values after the reduction.
+
+Complete vectors need no scalar work. If rows remain, process them
+after reducing every filter in that group. Filters that cannot use
+packing go through the same kernel selection as a single comparison.
+
 For example, 1,024 rows give D = 64 and allow a span of 262,143.
 The bounds apply even if the filter selects neither endpoint. NULLs
 never contribute. Their zero placeholders can widen the stored range
@@ -581,7 +594,15 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench layout.db auto 2 history > auto-history.csv
 ./stock-bench layout.db stock 1 kernels > stock-kernels.csv
 ./modified-bench layout.db auto 1 kernels > auto-kernels.csv
+./stock-bench layout.db stock 1 filters > stock-filters.csv
+./modified-bench layout.db auto 1 filters > auto-filters.csv
 ```
+
+The `filters` mode measures two, four and eight filtered sums over the
+same integer inputs. With `create-layout`, both fit in signed 16 bits.
+Each trial records 128 executions per width. Compare step 1 separately
+from the mean of steps 2 through 128. Check the result hashes against
+stock and confirm one build and 127 hits per width in automatic mode.
 
 Use a new disposable database. The harness uses identical prepared SQL,
 bindings and input data across builds. Compare checksums including REAL

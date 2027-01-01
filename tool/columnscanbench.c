@@ -479,7 +479,7 @@ int main(int argc, char **argv){
                    " | DB "
                    "stock|off|on|adaptive|shared|auto|cost TRIALS"
                    " [short|extra|tiny|budget|scans|sharing|layout|"
-                   "groups|history|kernels|loads|refill]"
+                   "groups|history|kernels|filters|loads|refill]"
                    "\n",argv[0]);
     return 1;
   }
@@ -560,7 +560,8 @@ int main(int argc, char **argv){
        "prior_hits,step,pager_misses");
   if( argc==5
    && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0
-    || strcmp(argv[4],"history")==0 || strcmp(argv[4],"kernels")==0)
+    || strcmp(argv[4],"history")==0 || strcmp(argv[4],"kernels")==0
+    || strcmp(argv[4],"filters")==0)
   ){
     execSql("SELECT sum(x+0) FROM fact NOT INDEXED");
     if( strcmp(argv[4],"history")==0 ){
@@ -575,6 +576,28 @@ int main(int argc, char **argv){
       traceLayout(mode,trials,"selectivity","xn",96,0);
     }else if( strcmp(argv[4],"kernels")==0 ){
       traceKernels(mode,trials);
+    }else if( strcmp(argv[4],"filters")==0 ){
+      /* Change the first threshold on every execution. */
+      for(i=2; i<=8; i*=2){
+        char name[24];
+        Work w = {name,0,BUILD,5000,1};
+        sqlite3_str *s = sqlite3_str_new(db);
+        char *sql;
+        int j;
+        sqlite3_snprintf(sizeof(name),name,"filters_%d",i);
+        sqlite3_str_appendall(s,"SELECT sum(y) FILTER (WHERE x<?)");
+        for(j=1; j<i; j++){
+          sqlite3_str_appendf(s,",sum(y) FILTER (WHERE x<%d)",j*1100);
+        }
+        sqlite3_str_appendall(s," FROM fact");
+        sql = sqlite3_str_finish(s);
+        check(sql!=0,"out of memory");
+        w.zSql = sql;
+        p = prepare(sql);
+        traceQueries(mode,trials,w,&p,1,128,0);
+        OK(sqlite3_finalize(p));
+        sqlite3_free(sql);
+      }
     }else if( strcmp(argv[4],"groups")==0 ){
       traceLayout(mode,trials,"grouped",0,48,0);
     }else{
