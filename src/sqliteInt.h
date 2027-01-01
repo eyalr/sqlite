@@ -1767,11 +1767,9 @@ struct sqlite3 {
     u32 nEvict, nGroup, nReal;
     u32 nColumn, nReuse, nPartial; /* Shared column statistics */
     struct ColumnProjection pending; /* Last miss deferred under pressure */
-    u32 nBypass, nProbe, nReject, nBudget, nDefer, nTune;
+    u32 nBypass, nProbe, nReject, nBudget, nDefer;
     const char *zDecision;       /* Most recent eligible scan */
     int nEstimate;              /* Estimated rows on the last miss */
-    int aTime[6][2];            /* Median ns per block, AVX2 and AVX-512 */
-    int iClass;                 /* Most recent kernel class, or -1 */
   } colScan;
 #endif
   u32 nSchemaLock;              /* Do not reset the schema when non-zero */
@@ -1985,7 +1983,7 @@ struct sqlite3 {
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
 # define SQLITE_ColumnScan    HI(0x00080) /* Try packed aggregates */
 # define SQLITE_ColumnReuse   HI(0x00100) /* Keep unchanged projections */
-# define SQLITE_ColumnAdapt   HI(0x00200) /* Plan and tune column scans */
+# define SQLITE_ColumnAdapt   HI(0x00200) /* Plan column scan admission */
 # define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
 # define SQLITE_ColumnAuto    HI(0x00800) /* Choose the retained layout */
 # define SQLITE_ColumnCost    HI(0x01000) /* Legacy setting, no effect */

@@ -1181,7 +1181,6 @@ void sqlite3Pragma(
 #ifndef SQLITE_OMIT_FLAG_PRAGMAS
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
-    int i = db->colScan.iClass;
     pParse->nMem = 39;
     sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiiiiiiiiii" "iiiiiiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
@@ -1191,10 +1190,9 @@ void sqlite3Pragma(
         (int)db->colScan.nGroup, (int)db->colScan.nReal,
         (int)db->colScan.nBypass, (int)db->colScan.nProbe,
         (int)db->colScan.nReject, (int)db->colScan.nBudget,
-        (int)db->colScan.nDefer, (int)db->colScan.nTune,
+        (int)db->colScan.nDefer, 0,
         db->colScan.zDecision, db->colScan.nEstimate,
-        i<0 ? 0 : db->colScan.aTime[i][0],
-        i<0 ? 0 : db->colScan.aTime[i][1],
+        0, 0, /* Retired SIMD timings */
         (int)db->colScan.nColumn, (int)db->colScan.nReuse,
         (int)db->colScan.nPartial,
         /* Preserve the retired layout, timing and forecast fields. */
@@ -1219,7 +1217,6 @@ void sqlite3Pragma(
        && ((db->flags & mask)!=0)!=sqlite3GetBoolean(zRight,0)
       ){
         sqlite3ColumnScanClear(db);
-        memset(db->colScan.aTime,0,sizeof(db->colScan.aTime));
       }
 #endif
       if( sqlite3GetBoolean(zRight, 0) ){
@@ -1232,7 +1229,6 @@ void sqlite3Pragma(
         db->flags &= ~mask;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
         if( mask==SQLITE_ColumnAdapt ){
-          memset(db->colScan.aTime,0,sizeof(db->colScan.aTime));
           db->colScan.pending.iRoot = 0;
         }
         if( mask & (SQLITE_ColumnScan|SQLITE_ColumnReuse) ){

@@ -108,8 +108,8 @@ from B-tree operations and interrupts propagate.
 
 Use `PRAGMA column_scan_shared=ON` with `column_scan=ON` to retain
 individual columns. The setting is independent of adaptive planning
-and cross-transaction reuse. Changing the layout discards all entries,
-the pending admission and the per-class calibration times. Sharing is
+and cross-transaction reuse. Changing the layout discards all entries
+and any pending admission. Sharing is
 private to one connection and one validated snapshot. It does not enable
 SQLite shared-cache mode. No arrays are written to the file.
 
@@ -136,8 +136,11 @@ and aggregate again.
 Each vector is keyed by table root, physical column number and numeric
 representation. Blocks from different columns cover the same input rows.
 The last block allocates value space only for its actual rows. A block
-with NULLs begins with a bitmap. A dense block omits it. Values retain
-their original row positions even when the other input changes.
+containing both NULLs and values starts with a bitmap. A dense block
+omits the bitmap. A shared block containing only NULLs retains just its
+header with the logical row count. Skip that block for a numeric query
+if either input has no values, but keep the two block lists in step.
+Grouping still falls back to ordinary SQLite on any NULL input.
 
 Each shared integer block uses two bytes per row if every value fits in
 [-32768,32767], otherwise four. A single outlier widens just its own
@@ -148,7 +151,12 @@ read the same signed values. Pairs always use full-width vectors.
 
 A shared scan combines the two NULL masks before reduction. SIMD kernels
 mask out inactive lanes and the portable path tests the same bits. Mixed
-integer and REAL projections widen one input in reusable scratch space.
+integer and REAL queries keep each input in its own type in both the
+shared and paired layouts. Compare a signed integer with a floating
+point bound by converting the operand in registers. The conversion
+is exact for every supported integer. A REAL predicate over an integer
+SUM uses its mask to select integer addends directly. REAL sums still
+visit selected values in input order for compensated addition.
 Grouped scans compute the range and any remainders from the raw vector
 without modifying it. That extra work can make repeated grouping slower
 than the pair layout. Any NULL group input still requires the sorter.
@@ -173,7 +181,7 @@ PRAGMA column_scan_auto_layout;
 The last statement should return 1. Automatic selection takes precedence
 over `column_scan_shared`. It works with or without adaptive planning.
 All switches default to OFF. Changing either layout switch clears the
-cache, pending admission and calibration. Autocommit still streams unless
+cache and pending admission. Autocommit still streams unless
 `column_scan_reuse` is enabled.
 
 For scans that can retain inputs, use the following rules.
@@ -207,8 +215,7 @@ filters with many NULLs, fixed pairs can save work by dropping masked
 rows during loading.
 
 For compatibility, `PRAGMA column_scan_cost_aware` accepts and returns
-the legacy setting. It has no effect from V7 onward. The separate
-adaptive planner can still compare available SIMD widths.
+the legacy setting. It has no effect from V7 onward.
 
 ## Adaptive planning
 
@@ -248,36 +255,24 @@ the estimate and sampling steps entirely.
 
 These thresholds are conservative heuristics for this prototype. They
 are not cost estimates derived from ANALYZE. Turning off adaptive mode
-clears its pending request and calibration measurements. Retained
+clears its pending request. Retained
 projections remain valid under the ordinary retention rules.
 
-## Measuring SIMD width
+## SIMD selection and integer accumulation
 
-On Linux x86-64 builds with both SIMD kernels, a monotonic clock and
-runtime AVX2 and AVX-512F support, keep separate measurements for SUM
-and COUNT on integer, REAL and small-range grouped inputs. The direct
-32-slot grouping loop skips calibration, reports a scalar kernel and
-clears the current class. For the first sufficiently large scan in
-each SIMD class, compare both implementations on the same seven
-full blocks. For compacted pairs require at least half the input rows
-to survive compaction. Shared vectors process all lanes with NULL masks.
-Require at least eight estimated blocks on a miss or eight retained blocks
-on a hit before trying. The order of the timed calls alternates. One
-call uses a private copy of the aggregate state. Both results must agree
-before continuing.
+Choose the widest compiled kernel supported by the current CPU. The
+initial scan decodes 32-bit integers. Later hits may have 16-bit
+inputs and NULL masks. Since V12, timings from the first scan no
+longer determine how subsequent queries run. The adaptive setting
+controls admission, sampling and streaming. Direct grouping and
+unfiltered REAL aggregates still use scalar reductions.
 
-The AVX2 median must be at least 5% lower to displace AVX-512F. The
-selected kernel processes remaining blocks and future scans in that class.
-The timings exclude B-tree traversal, decoding, allocations and the
-comparison of results. They describe a local block reduction, so they do
-not guarantee the fastest whole query. Measurements persist across read
-transactions on the connection. Toggle `column_scan_adaptive` off and on
-to retrain after moving to different hardware. The counters are cumulative.
-
-When training is unavailable, incomplete or disabled, use the widest
-supported kernel. Unfiltered REAL sums, direct grouping and targets
-without an explicit SIMD implementation use the scalar path. Forced portable and
-AVX2-only builds do not try to run an unavailable kernel.
+For a signed 16-bit addend, every partial sum of a block fits in a
+signed 32-bit lane. Even 16,384 copies of −32,768 sum to −536,870,912.
+Use 32-bit lanes for these blocks and 64-bit lanes for wider inputs.
+The running integer aggregate is always 64-bit. The two inputs may
+have different widths. Masks are applied before adding or counting.
+No extra SIMD instruction set is required for narrow accumulation.
 
 ## Memory and lifetime
 
@@ -297,9 +292,10 @@ in bytes (0 to 2147483647). It counts requested block bytes, excluding
 allocator overhead, cursor results and scratch space. An oversized scan
 can evict other entries while building. It then finishes in scratch
 space without retaining a partial result. A shared scan reuses one
-allocation for two decode buffers and a conversion or mask buffer.
-Each has space for a header, one bitmap and a batch of doubles. If a
-stored block cannot fit or its allocation fails, release the unfinished
+allocation for two decode buffers and scratch space. Each decode
+buffer holds a header, one bitmap and a batch of doubles. Scratch
+space holds just one bitmap for scalar aggregates or one batch of
+32-bit keys for grouping. If a stored block cannot fit or its allocation fails, release the unfinished
 lists and finish the scan in these buffers. If scratch allocation fails,
 use ordinary SQLite. Autocommit without reuse and adaptive plans to
 stream use the pair layout directly. A zero limit always streams.
@@ -334,7 +330,6 @@ cache. Without a usable hint the defaults are 2048 integer pairs or
 1024 double pairs. Shared storage uses the double batch size for all
 vectors to keep block boundaries identical. Two dense integer inputs
 occupy about one eighth to one quarter of L1, depending on width.
-An integer paired with a REAL is exact in a double.
 GCC and Clang x86-64 builds select AVX-512F, AVX2 or portable C at runtime.
 Other targets use portable C. Define `SQLITE_COLUMN_SCAN_SCALAR` to omit
 both explicit SIMD kernels or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit just
@@ -360,11 +355,11 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | rejections | Samples that ruled out packing |
 | budget_streams | Plans to stream because the estimate exceeded the cap |
 | deferred | Plans to stream to avoid displacing retained data |
-| calibrations | Completed comparisons of the two SIMD widths |
+| calibrations | Retired in V12, always zero |
 | decision | Decision on the last eligible attempt |
 | estimated_rows | Last estimate, capped at INT_MAX, or 0 without an estimate |
-| avx2_ns | Median block time for the last class, or 0 if unavailable |
-| avx512_ns | Corresponding AVX-512F time in nanoseconds |
+| avx2_ns | Retired in V12, always zero |
+| avx512_ns | Retired in V12, always zero |
 | column_builds | Individual shared columns admitted |
 | column_reuses | Resident columns used by successful shared scans |
 | partial_hits | Shared scans that read one resident and one missing input |

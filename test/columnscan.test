@@ -383,18 +383,14 @@ do_test 4.49 {
 } {1 build}
 do_test 4.50 {
   set st [colstats]
-  set t2 [lindex $st 19]
-  set t5 [lindex $st 20]
-  if {$t2==0 && $t5==0} {
-    expr {[lindex $st 6] in {scalar avx2 avx512f}}
-  } else {
-    set want [expr {$t2*100<=$t5*95 ? "avx2" : "avx512f"}]
-    expr {[lindex $st 6] eq $want}
-  }
-} 1
-set old [lindex [colstats] 16]
+  set kernel [lindex $st 6]
+  list [expr {$kernel in {scalar avx2 avx512f}}] [lrange $st 19 20]
+} {1 {0 0}}
 do_execsql_test 4.51 {SELECT sum(b) FROM sample} 536920065
-do_test 4.52 {lindex [colstats] 16} $old
+do_test 4.52 {
+  set st [colstats]
+  list [expr {[lindex $st 6] eq $kernel}] [lindex $st 16]
+} {1 0}
 do_execsql_test 4.53 {
   PRAGMA column_scan_adaptive=OFF;
   SELECT sum(x) FROM little;
@@ -855,4 +851,60 @@ foreach q {
 }
 do_execsql_test 13.5 {COMMIT; PRAGMA integrity_check} ok
 do_test 13.6 {lindex [colstats] 4} 0
+
+# Keep the number and order of logical rows even if a whole block
+# contains NULLs. Include signed extremes and a partial final block.
+do_execsql_test 14.0 {
+  CREATE TABLE runs(i INT, x INT, y INT, z REAL, a INT, b REAL);
+  WITH RECURSIVE t(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM t WHERE i<4*$n+30
+  ) INSERT INTO runs SELECT i,
+    CASE WHEN i>=$n THEN CASE WHEN i=3*$n THEN 32768 ELSE -32768 END END,
+    CASE WHEN i<2*$n OR i>=3*$n THEN
+      CASE WHEN i=4*$n THEN -2147483648 ELSE 32767 END END,
+    CASE WHEN i<3*$n OR i>=4*$n THEN (i%59-30)/8.0 END, NULL, NULL FROM t;
+  BEGIN;
+  SELECT sum(a), count(b) FROM runs;
+} {{} 0}
+do_test 14.1 {
+  db eval {SELECT sum(a) FROM runs}
+  set size [lindex [colstats] 4]
+  db eval {SELECT sum(b) FROM runs}
+  set st [colstats]
+  list [expr {$size>0 && $size<5*64}] [expr {[lindex $st 4]==2*$size}]
+} {1 1}
+do_execsql_test 14.2 {
+  SELECT count(*) FROM runs WHERE b<>0;
+  SELECT count(b) FROM runs WHERE a=0;
+  SELECT sum(y) FROM runs WHERE b<1;
+  SELECT sum(b) FROM runs WHERE y>0;
+  SELECT sum(x) FROM runs WHERE a=0;
+  SELECT a,count(*) FROM runs GROUP BY 1;
+} [list 0 0 {} {} {} {} [expr {4*$n+31}]]
+do_test 14.3 {lindex [colstats] 17} fallback
+set i 0
+foreach q {
+  {sum(y) FROM runs WHERE x>=-32768}
+  {sum(x) FROM runs WHERE y<=32767}
+  {sum(x) FROM runs WHERE z<>-1.25}
+  {sum(y) FROM runs WHERE z<0.375}
+  {count(x) FROM runs WHERE z>=0.375}
+  {sum(z) FROM runs WHERE x<=-32767.5}
+  {sum(z) FROM runs WHERE x>32767.5}
+  {sum(z) FROM runs WHERE y=32767}
+  {sum(z) FROM runs WHERE y<>-2147483648}
+  {count(z) FROM runs WHERE y<1.25}
+} {
+  incr i
+  do_test 14.4.$i {
+    set sql "SELECT $q"
+    db eval {PRAGMA column_scan=OFF}
+    set ref [db eval $sql]
+    db eval {PRAGMA column_scan=ON}
+    set first [db eval $sql]
+    set again [db eval $sql]
+    list [expr {$ref eq $first && $first eq $again}] [lindex [colstats] 17]
+  } {1 hit}
+}
+do_execsql_test 14.5 {COMMIT; PRAGMA integrity_check} ok
 finish_test
