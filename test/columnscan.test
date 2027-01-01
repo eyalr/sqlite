@@ -1160,4 +1160,50 @@ foreach shared {0 1} {
     }
   }
 }
+
+# The first query can use compact values and summaries immediately.
+# Load the predicate or addend first, then supply the missing input.
+do_execsql_test 19.0 {
+  PRAGMA column_scan_shared=ON;
+  CREATE TABLE fill(a, b, c, d, e, f, g, h, r REAL);
+  WITH RECURSIVE seq(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<4*$n+18
+  ) INSERT INTO fill SELECT
+    CASE WHEN i>=$n THEN i%3 END, zeroblob((i/23)%40), i%2, 0, i, 1,
+    CASE WHEN i%13 THEN i%32768 END,
+    CASE i/$n WHEN 0 THEN 17 WHEN 1 THEN NULL WHEN 2 THEN i%17
+              ELSE 1000000000+i END,
+    CASE i%3 WHEN 0 THEN 1e24 WHEN 1 THEN 0.5 ELSE -1e24 END FROM seq;
+} {}
+foreach {x y} {a h g a g h h g a r r h} {
+  set sql "SELECT sum($y) FILTER (WHERE $x<1),
+                  count($y) FILTER (WHERE $x<9999),
+                  sum($y) FILTER (WHERE $x<50000) FROM fill"
+  foreach prime [list {} $x $y] {
+    do_test 19.1.$x.$y.$prime {
+      db eval {PRAGMA column_scan=OFF}
+      set ref [db eval $sql]
+      db eval {PRAGMA column_scan=ON; BEGIN}
+      if {$prime ne ""} {db eval "SELECT sum($prime) FROM fill"}
+      set first [db eval $sql]
+      set how [lindex [colstats] 17]
+      set second [db eval $sql]
+      set hit [lindex [colstats] 17]
+      db eval COMMIT
+      list [expr {$ref eq $first && $ref eq $second}] $how $hit
+    } [list 1 [expr {$prime eq "" ? "build" : "partial"}] hit]
+  }
+}
+# A late unsupported value must invalidate the entire speculative result.
+do_test 19.2 {
+  db eval {PRAGMA column_scan=OFF; UPDATE fill SET h='7x' WHERE rowid=4*$n}
+  set sql {SELECT sum(h) FILTER (WHERE g<100),
+                  sum(h) FILTER (WHERE g<50000) FROM fill}
+  set ref [db eval $sql]
+  db eval {PRAGMA column_scan=ON; BEGIN}
+  set result [db eval $sql]
+  set stats [colstats]
+  db eval COMMIT
+  list [expr {$result eq $ref}] [lindex $stats 17] [lindex $stats 4]
+} {1 fallback 0}
 finish_test

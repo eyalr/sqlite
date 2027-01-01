@@ -87,10 +87,18 @@ For each cell, the loader checks that the offset lies beyond the pointer
 array and before any reserved bytes. It reads the payload length, skips
 the rowid varint (up to nine bytes) and verifies that the complete record
 is local and fits in the usable part of the page. The decoder locates
-both requested fields before reading them. For an integer stored in
-one to four bytes, read a big-endian word ending at the last byte of
-the field. The first data byte has at least three preceding bytes in the
-cell (the rowid, header size and serial type). Mask off any prefix bytes
+both requested fields before reading them.
+
+At the start of each block, check whether either input needs REAL
+affinity. In the integer case the decoder receives constant zero REAL
+flags so the compiler can remove the conversions and double stores.
+Both cases use the same record parser. No row determines the types
+or offsets of subsequent rows.
+
+For an integer stored in one to four bytes, read a big-endian word
+ending at the last byte of the field. The first data byte has at
+least three preceding bytes in the cell (the rowid, header size and
+serial type). Mask off any prefix bytes
 and subtract the sign bit to sign-extend the value. This reads no bytes
 beyond the field. Use the regular decoder for wide integers and floating
 point. For a shared input, provisionally count the whole run as non-NULL
@@ -179,11 +187,16 @@ and total so it can serve in either role. Its integer range also
 determines whether the values fit in 16 bits. NULL placeholders contain
 zero. They can widen the range but never affect the sum or count.
 
-The original scan validates every row. Shared columns are summarized
-when copied from the decode buffer and use the summaries on full hits.
-A retained pair can use its summary as soon as it is built. Streaming
-without retention does not need summaries. Changing the bound or the
-operator does not invalidate a summary.
+The original scan validates every row. Summarize and store each new
+shared block before evaluating the query. A build, a partial fill and
+a cache hit can all use the same compact vectors and summaries. A
+retained pair can also use its summary as soon as it is built.
+
+Keep the decode buffers intact until storage for every new input in
+the block succeeds. If the budget or an allocation prevents retention,
+release the incomplete lists and continue from the current buffers.
+Streaming uses the row kernels without depending on summaries. Changing
+the bound or operator does not invalidate a summary.
 
 * Check the normalized comparison against both ends of the range.
   For equality a bound inside the range may be absent. Only a constant
@@ -258,7 +271,7 @@ carry into the sum. Scalar code processes the remaining rows.
   each match. The signed sum lies between -8,355,840 and 8,355,585.
   Recover it with an arithmetic shift. This path needs no range test
   or baseline adjustment.
-* For a 32-bit addend on a full shared cache hit, use its own summary.
+* For a retained shared 32-bit addend, use its own summary.
   Let L and H be the block minimum and maximum. Check in 64 bits that
   D times (H - L) is strictly below 2^24. For each match, use the
   nonnegative difference from L in place of the value. Recover the
@@ -403,9 +416,10 @@ projections remain valid under the ordinary retention rules.
 ## SIMD selection and integer accumulation
 
 Choose the widest compiled kernel supported by the current CPU. The
-initial scan decodes 32-bit integers. Later hits may have 16-bit
-inputs and NULL masks. Since V12, timings from the first scan no
-longer determine how subsequent queries run. The adaptive setting
+initial scan decodes integers into 32-bit buffers. A stored block can
+use 16-bit inputs and NULL masks from its first evaluation. Since V12,
+timings from the first scan no longer determine how subsequent queries
+run. The adaptive setting
 controls admission, sampling and streaming. Grouping uses the same
 portable packed arithmetic on all targets. It reports scalar, as do
 unfiltered REAL aggregates.

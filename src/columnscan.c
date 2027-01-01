@@ -919,12 +919,12 @@ static SQLITE_INLINE void columnGroupAdd(
 */
 static SQLITE_INLINE int columnDecode(
   const u8 *z, u32 n, ColumnQuery *q, ColumnBlock *b, int nBatch,
-  ColumnBlock *b2, int row
+  ColumnBlock *b2, int row, int flags
 ){
   u32 local, off, hdr, first;
   int x = q->iX, y = q->iY;
-  int rx = q->flags & COLUMN_REAL_X;
-  int ry = q->flags & COLUMN_REAL_Y;
+  int rx = flags & COLUMN_REAL_X;
+  int ry = flags & COLUMN_REAL_Y;
   int i, last = MAX(x,y);
   int tx, ty;
   ColumnValue a, d;
@@ -977,9 +977,9 @@ static SQLITE_INLINE int columnDecode(
 ** using a borrowed page. Return false for an unsupported record. On
 ** success *pRc is the result of advancing past the final run.
 */
-static SQLITE_INLINE int columnLoad(
+static SQLITE_INLINE int columnFill(
   BtCursor *c, ColumnQuery *q, ColumnBlock *b, int nBatch,
-  ColumnBlock *b2, int *pRc
+  ColumnBlock *b2, int *pRc, int flags
 ){
   int rc;
   do{
@@ -996,7 +996,9 @@ static SQLITE_INLINE int columnLoad(
     for(i=0; i<n; i++){
       u32 size;
       const u8 *z = columnRecord(&page,page.aCell+2*i,&size);
-      if( !z || !columnDecode(z,size,q,b,nBatch,b2,b->nRow+i) ) return 0;
+      if( !z || !columnDecode(z,size,q,b,nBatch,b2,b->nRow+i,flags) ){
+        return 0;
+      }
     }
     b->nRow += n;
     rc = sqlite3BtreeColumnNext(c,n);
@@ -1006,6 +1008,19 @@ static SQLITE_INLINE int columnLoad(
   return 1;
 }
 
+/* Choose once per block. With constant zero flags the compiler can
+** remove both REAL conversions and double stores from the integer loop.
+** The same decoder checks every serial type in either case. */
+static SQLITE_INLINE int columnLoad(
+  BtCursor *c, ColumnQuery *q, ColumnBlock *b, int nBatch,
+  ColumnBlock *b2, int *pRc
+){
+  if( !(q->flags & COLUMN_REAL) ){
+    return columnFill(c,q,b,nBatch,b2,pRc,0);
+  }
+  return columnFill(c,q,b,nBatch,b2,pRc,q->flags);
+}
+
 /* Admission samples leave the cursor on the record being tested. */
 static int columnSample(BtCursor *c, ColumnQuery *q, ColumnBlock *b){
   BtColumnPage page;
@@ -1013,7 +1028,7 @@ static int columnSample(BtCursor *c, ColumnQuery *q, ColumnBlock *b){
   u32 n;
   if( !sqlite3BtreeColumnPage(c,&page) ) return 0;
   z = columnRecord(&page,page.aCell,&n);
-  return z && columnDecode(z,n,q,b,0,0,0);
+  return z && columnDecode(z,n,q,b,0,0,0,q->flags);
 }
 
 /*
@@ -1332,7 +1347,7 @@ static int columnStore(
 ** masks, if needed, lives only until the end of the current block. */
 static int columnApply(
   ColumnQuery *q, ColumnBlock *x, ColumnBlock *y, int prefix, u8 *tmp,
-  int hit
+  int summarized
 ){
   int n = x->nRow;
   u8 *vx = COLUMN_DATA(x);
@@ -1363,7 +1378,7 @@ static int columnApply(
     for(i=0; i<(n+7)/8; i++) tmp[i] = mx[i] | my[i];
     q->aNull = tmp;
   }
-  columnEval(q,vx,vy,n,hit ? x : 0,y);
+  columnEval(q,vx,vy,n,summarized ? x : 0,y);
   return 1;
 }
 
@@ -1409,7 +1424,6 @@ static int columnShared(
         a[i].pRead = b[i]->pNext;
       }
     }
-    if( nInput==1 ) b[1] = b[0];
     if( nNew ){
       ColumnQuery *fields = nNew==1 ? &load : q;
       ColumnBlock *other = nNew==1 ? b[first] : b[1];
@@ -1418,10 +1432,6 @@ static int columnShared(
     }else if( !a[0].pRead ){
       rc = SQLITE_DONE;
     }
-    if( *pnRow>INT_MAX-b[0]->nRow
-     || !columnApply(q,b[0],b[1],prefix,mem+nNew*stride,!nNew)
-    ) goto shared_reject;
-    *pnRow += b[0]->nRow;
     for(i=0; i<nInput && retain; i++){
       if( a[i].isNew ){
         retain = columnStore(db,&a[i],b[i],nNew,nPinned,&nByte);
@@ -1435,6 +1445,18 @@ static int columnShared(
         }
       }
     }
+    /* Use the same compact vectors and summaries on the first scan
+    ** and on cache hits. Keep both scratch inputs until storage succeeds. */
+    if( retain ){
+      for(i=0; i<nInput; i++){
+        if( a[i].isNew ) b[i] = a[i].list.pLast;
+      }
+    }
+    if( nInput==1 ) b[1] = b[0];
+    if( *pnRow>INT_MAX-b[0]->nRow
+     || !columnApply(q,b[0],b[1],prefix,mem+nNew*stride,!nNew || retain)
+    ) goto shared_reject;
+    *pnRow += b[0]->nRow;
   }while( rc==SQLITE_OK );
   if( a[0].pRead || a[1].pRead ) goto shared_reject;
   db->colScan.nReuse += nInput-nNew;
