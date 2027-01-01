@@ -1765,6 +1765,12 @@ struct sqlite3 {
     const char *zKernel;        /* Last kernel selected */
     u32 nBuild, nHit, nStream, nFallback;
     u32 nEvict, nGroup, nReal;
+    struct ColumnProjection pending; /* Last miss deferred under pressure */
+    u32 nBypass, nProbe, nReject, nBudget, nDefer, nTune;
+    const char *zDecision;       /* Most recent eligible scan */
+    int nEstimate;              /* Estimated rows on the last miss */
+    int aTime[6][2];            /* Median ns per block, AVX2 and AVX-512 */
+    int iClass;                 /* Most recent kernel class, or -1 */
   } colScan;
 #endif
   u32 nSchemaLock;              /* Do not reset the schema when non-zero */
@@ -1978,6 +1984,7 @@ struct sqlite3 {
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
 # define SQLITE_ColumnScan    HI(0x00080) /* Try packed aggregates */
 # define SQLITE_ColumnReuse   HI(0x00100) /* Keep unchanged projections */
+# define SQLITE_ColumnAdapt   HI(0x00200) /* Plan and tune column scans */
 void sqlite3ColumnScanClear(sqlite3*);
 #endif
 

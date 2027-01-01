@@ -83,9 +83,14 @@ set pragma_def {
   ARG:  SQLITE_ColumnReuse
   IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
+  NAME: column_scan_adaptive
+  TYPE: FLAG
+  ARG:  SQLITE_ColumnAdapt
+  IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
+
   NAME: column_scan_stats
   FLAG: Result0
-  COLS: builds hits streams fallbacks bytes batch_rows kernel entries evictions grouped real_scans
+  COLS: builds hits streams fallbacks bytes batch_rows kernel entries evictions grouped real_scans bypasses probes rejections budget_streams deferred calibrations decision estimated_rows avx2_ns avx512_ns
   IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
   NAME: automatic_index

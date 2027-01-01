@@ -305,6 +305,116 @@ do_execsql_test 4.20 {
 } {2147483616 13 2147483647 12 -2147483648 -1 2147483616 13 2147483647 12}
 do_test 4.21 {expr {[lindex [colstats] 9]==$ng+1}} 1
 
+# Adaptive planning is an additional opt-in. The first 11 statistics
+# retain their original meaning. Check decisions on a fresh connection.
+do_test 4.30 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA column_scan_adaptive;
+    PRAGMA column_scan=ON;
+    PRAGMA column_scan_adaptive=ON;
+    PRAGMA column_scan_reuse=ON;
+    CREATE TABLE little(x INT);
+    INSERT INTO little VALUES(1),(2),(3);
+    SELECT sum(x) FROM little;
+  }
+} {0 6}
+do_test 4.31 {lrange [colstats] 11 18} {1 0 0 0 0 0 size 3}
+
+# Repeated small queries can benefit from packing on this snapshot.
+do_execsql_test 4.31a {SELECT sum(x) FROM little} 6
+do_test 4.31b {lindex [colstats] 17} build
+do_execsql_test 4.31c {SELECT sum(x) FROM little} 6
+do_test 4.31d {lindex [colstats] 17} hit
+
+# Include one unsupported value at the end, one near the middle, and
+# one intentionally outside the sample. Every result must match SQLite.
+do_execsql_test 4.32 {
+  CREATE TABLE sample(a,b,c,d,e,f);
+  WITH RECURSIVE s(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<32769
+  ) INSERT INTO sample SELECT
+    i%11, i, CASE i WHEN 32769 THEN 'x' ELSE i END,
+    CASE i WHEN 16385 THEN 'y' ELSE i END,
+    CASE i WHEN 32123 THEN 'z' ELSE i END,
+    CASE i WHEN 32769 THEN 1000 ELSE 1 END FROM s;
+  SELECT count(c) FROM sample;
+} 32769
+do_test 4.33 {
+  set st [colstats]
+  list [lindex $st 3] [lindex $st 4] [lindex $st 13] [lindex $st 17]
+} {0 0 1 rejected}
+do_execsql_test 4.34 {SELECT count(c) FROM sample} 32769
+do_test 4.35 {lindex [colstats] 17} negative
+do_execsql_test 4.36 {SELECT count(d) FROM sample} 32769
+do_test 4.37 {lindex [colstats] 17} rejected
+do_execsql_test 4.38 {SELECT count(e) FROM sample} 32769
+do_test 4.39 {
+  set st [colstats]
+  list [lindex $st 3] [lindex $st 17]
+} {1 fallback}
+do_execsql_test 4.40 {
+  SELECT f,count(*) FROM sample GROUP BY f;
+} {1 32768 1000 1}
+do_test 4.41 {lindex [colstats] 17} rejected
+
+# Correcting the input invalidates the negative entries. Fill four
+# slots, stream a fifth projection once, and admit it on the next miss.
+do_execsql_test 4.42 {
+  UPDATE sample SET c=b,d=b,e=b,f=1;
+  SELECT count(c) FROM sample;
+  SELECT count(d) FROM sample;
+  SELECT count(e) FROM sample;
+  SELECT count(f) FROM sample;
+} {32769 32769 32769 32769}
+do_test 4.43 {lindex [colstats] 7} 4
+do_execsql_test 4.44 {SELECT sum(b) FROM sample} 536920065
+do_test 4.45 {
+  set st [colstats]
+  list [lindex $st 8] [lindex $st 15] [lindex $st 17]
+} {0 1 deferred}
+do_execsql_test 4.46 {SELECT count(c) FROM sample} 32769
+do_test 4.47 {lindex [colstats] 17} hit
+do_execsql_test 4.48 {SELECT sum(b) FROM sample} 536920065
+do_test 4.49 {
+  set st [colstats]
+  list [lindex $st 8] [lindex $st 17]
+} {1 build}
+do_test 4.50 {
+  set st [colstats]
+  set t2 [lindex $st 19]
+  set t5 [lindex $st 20]
+  if {$t2==0 && $t5==0} {
+    expr {[lindex $st 6] in {scalar avx2 avx512f}}
+  } else {
+    set want [expr {$t2*100<=$t5*95 ? "avx2" : "avx512f"}]
+    expr {[lindex $st 6] eq $want}
+  }
+} 1
+set old [lindex [colstats] 16]
+do_execsql_test 4.51 {SELECT sum(b) FROM sample} 536920065
+do_test 4.52 {lindex [colstats] 16} $old
+do_execsql_test 4.53 {
+  PRAGMA column_scan_adaptive=OFF;
+  SELECT sum(x) FROM little;
+} 6
+do_test 4.54 {lindex [colstats] 17} build
+do_test 4.55 {lrange [colstats] 19 20} {0 0}
+do_execsql_test 4.56 {
+  PRAGMA column_scan_adaptive=ON;
+  INSERT INTO sample(rowid,a,b,c,d,e,f)
+    VALUES(-9223372036854775808,-1,1,1,1,1,1),
+          (9223372036854775807,10,1,1,1,1,1);
+  SELECT sum(b) FROM sample;
+  SELECT sum(b) FROM sample;
+} {536920067 536920067}
+do_test 4.57 {lindex [colstats] 17} hit
+
+ifcapable !wal {
+  db eval {CREATE TABLE t(x,y); INSERT INTO t VALUES(1,2)}
+}
+
 ifcapable wal {
   do_test 5.0 {
     db close

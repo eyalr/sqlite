@@ -85,6 +85,8 @@ static void populate(void){
 #define REUSE 5
 #define ALTERNATE 6
 #define ALTWARM 7
+#define PRESSURE 8
+#define BUDGET 9
 #define QSUM "SELECT sum(y) FROM fact WHERE x<?"
 typedef struct Work Work;
 struct Work {
@@ -126,7 +128,11 @@ static const Work workloads[] = {
   {"expression", "SELECT sum(y+1) FROM fact WHERE x<?", WARM, 5000, 1},
   {"late_fallback", "SELECT sum(mixed) FROM fact", BUILD, 0, 1},
   {"known_fallback", "SELECT sum(mixed) FROM fact", WARM, 0, 1},
-  {"updates", "UPDATE fact SET n=n+1 WHERE rowid=?", WRITE, 1, 1000}
+  {"updates", "UPDATE fact SET n=n+1 WHERE rowid=?", WRITE, 1, 1000},
+  {"pressure", QSUM, PRESSURE, 5000, 5},
+  {"budget", QSUM, BUDGET, 5000, 2},
+  {"small_auto", QSUM, AUTO, 5000, 2000},
+  {"small_warm", QSUM, WARM, 5000, 2000}
 };
 
 /* Include binding, execution, consuming all rows, and reset. Hash each
@@ -136,7 +142,12 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
   u64 hash = 0;
   for(j=0; j<w->repeat; j++){
     int rc;
-    sqlite3_stmt *p = ap[ap[1] ? j%3 : 0];
+    sqlite3_stmt *p;
+    if( w->kind==PRESSURE || w->kind==BUDGET ){
+      p = ap[j];
+    }else{
+      p = ap[ap[1] ? j%3 : 0];
+    }
     if( w->bound ){
       int v = w->bound+(trial+3*j)%9-4;
       if( w->repeat==1000 ) v = 1+(j*7919+trial*179)%nRow;
@@ -165,24 +176,62 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
 }
 
 /* Read counters using a fresh statement, outside the timed region. */
-static void stats(int *a){
+typedef struct Metrics Metrics;
+struct Metrics {
+  int a[21];
+  char zKernel[16];
+  char zDecision[16];
+};
+
+static void stats(Metrics *m){
   sqlite3_stmt *p = prepare("PRAGMA column_scan_stats");
   int i;
+  memset(m,0,sizeof(*m));
   if( sqlite3_step(p)==SQLITE_ROW ){
-    for(i=0; i<5; i++) a[i] = sqlite3_column_int(p,i);
+    for(i=0; i<sqlite3_column_count(p) && i<21; i++){
+      if( i==6 || i==17 ){
+        const unsigned char *z = sqlite3_column_text(p,i);
+        if( z ) sqlite3_snprintf(16,i==6 ? m->zKernel : m->zDecision,"%s",z);
+      }else{
+        m->a[i] = sqlite3_column_int(p,i);
+      }
+    }
   }
   OK(sqlite3_finalize(p));
 }
+
+/* Fill four slots before a one-off fifth projection, or prime one small
+** projection before trying a second one that exceeds the byte limit. */
+static void prime(const Work *w){
+  execSql("BEGIN;SELECT sum(y) FROM fact WHERE x<5000");
+  if( w->kind==PRESSURE ){
+    execSql("SELECT sum(n) FROM fact WHERE x<5000;"
+            "SELECT count(*) FROM fact WHERE x<5000;"
+            "SELECT sum(r) FROM fact WHERE x<5000");
+  }
+}
 static void measure(const Work *w, const char *mode, int trials){
-  sqlite3_stmt *p[3] = {0};
+  sqlite3_stmt *p[5] = {0};
   int i, j;
-  int prev[5] = {0}, cur[5] = {0};
+  Metrics prev, cur;
+  int primed = w->kind==PRESSURE || w->kind==BUDGET;
   int warm = w->kind==WARM || w->kind==ALTWARM;
   int series = w->kind==SERIES || w->kind==ALTERNATE;
   p[0] = prepare(w->zSql);
   if( w->kind==ALTERNATE || w->kind==ALTWARM ){
     p[1] = prepare("SELECT sum(n) FROM fact WHERE x<?");
     p[2] = prepare("SELECT count(*) FROM fact WHERE x<?");
+  }
+  if( primed ){
+    p[1] = p[0];
+    if( w->kind==PRESSURE ){
+      p[0] = prepare("SELECT sum(x) FROM fact WHERE y<?");
+      p[2] = prepare("SELECT sum(n) FROM fact WHERE x<?");
+      p[3] = prepare("SELECT count(*) FROM fact WHERE x<?");
+      p[4] = prepare("SELECT sum(r) FROM fact WHERE x<?");
+    }else{
+      p[0] = prepare("SELECT sum(r) FROM fact WHERE x<?");
+    }
   }
   if( warm ) execSql("BEGIN");
   if( w->kind!=WRITE ) run(w,p,0);
@@ -191,23 +240,28 @@ static void measure(const Work *w, const char *mode, int trials){
     double ms;
     if( w->kind==BUILD || w->kind==WRITE ) execSql("BEGIN");
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=ON");
-    stats(prev);
+    if( primed ) prime(w);
+    stats(&prev);
     ms = nowMs();
     if( series ) execSql("BEGIN");
     hash = run(w,p,i);
     if( series ) execSql("COMMIT");
     ms = nowMs()-ms;
-    stats(cur);
+    stats(&cur);
+    if( primed ) execSql("COMMIT");
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=OFF");
     if( w->kind==BUILD ) execSql("COMMIT");
     if( w->kind==WRITE ) execSql("ROLLBACK");
     printf("%s,%d,%s,%d,%d,%.6f,%llu",mode,nRow,w->zName,i,w->repeat,
            ms,(unsigned long long)hash);
-    for(j=0; j<4; j++) printf(",%d",cur[j]-prev[j]);
-    printf(",%d\n",cur[4]);
+    for(j=0; j<4; j++) printf(",%d",cur.a[j]-prev.a[j]);
+    printf(",%d,%d",cur.a[4],cur.a[8]-prev.a[8]);
+    for(j=11; j<=16; j++) printf(",%d",cur.a[j]-prev.a[j]);
+    printf(",%s,%d,%s,%d,%d\n",cur.zDecision,cur.a[18],cur.zKernel,
+           cur.a[19],cur.a[20]);
   }
   if( warm ) execSql("COMMIT");
-  for(i=0; i<3; i++) OK(sqlite3_finalize(p[i]));
+  for(i=0; i<5; i++) OK(sqlite3_finalize(p[i]));
   fflush(stdout);
 }
 
@@ -216,8 +270,8 @@ int main(int argc, char **argv){
   const char *mode;
   sqlite3_stmt *p;
   if( argc!=4 && argc!=5 ){
-    fprintf(stderr,"Usage: %s DB create ROWS | DB stock|off|on TRIALS"
-                   " [short|extra]\n",argv[0]);
+    fprintf(stderr,"Usage: %s DB create ROWS | DB stock|off|on|adaptive TRIALS"
+                   " [short|extra|tiny|budget|scans]\n",argv[0]);
     return 1;
   }
   mode = argv[2];
@@ -225,7 +279,7 @@ int main(int argc, char **argv){
     FILE *in = fopen(argv[1],"rb");
     check(!in,"choose a new database file");
     nRow = atoi(argv[3]);
-    check(nRow>=1000 && nRow<=10000000,"row count");
+    check(nRow>=1 && nRow<=10000000,"row count");
     OK(sqlite3_open(argv[1],&db));
     populate();
     OK(sqlite3_close(db));
@@ -236,13 +290,23 @@ int main(int argc, char **argv){
   OK(sqlite3_open_v2(argv[1],&db,SQLITE_OPEN_READWRITE,0));
   execSql("PRAGMA cache_size=-1200000; PRAGMA mmap_size=0;"
           "PRAGMA temp_store=MEMORY");
-  if( strcmp(mode,"on")==0 ) execSql("PRAGMA column_scan=ON");
+  if( strcmp(mode,"adaptive")==0 ){
+    execSql("PRAGMA column_scan=ON;PRAGMA column_scan_adaptive=ON");
+    p = prepare("PRAGMA column_scan_adaptive");
+    check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
+          "adaptive planning unavailable");
+    OK(sqlite3_finalize(p));
+  }else if( strcmp(mode,"on")==0 ){
+    execSql("PRAGMA column_scan=ON");
+  }else{
+    check(strcmp(mode,"off")==0 || strcmp(mode,"stock")==0,"unknown mode");
+  }
   p = prepare("PRAGMA column_scan");
   if( strcmp(mode,"stock")==0 ){
     check(sqlite3_step(p)==SQLITE_DONE,"expected stock SQLite");
   }else{
     check(sqlite3_step(p)==SQLITE_ROW
-          && sqlite3_column_int(p,0)==(strcmp(mode,"on")==0),
+          && sqlite3_column_int(p,0)==(strcmp(mode,"off")!=0),
           "incorrect column_scan setting");
   }
   OK(sqlite3_finalize(p));
@@ -252,13 +316,24 @@ int main(int argc, char **argv){
   OK(sqlite3_finalize(p));
   fprintf(stderr,"%s %s\n",mode,sqlite3_sourceid());
   puts("mode,rows,workload,trial,calls,ms,checksum,builds,hits,streams,"
-       "fallbacks,bytes");
+       "fallbacks,bytes,evictions,bypasses,probes,rejections,budget_streams,"
+       "deferred,calibrations,decision,estimated_rows,kernel,avx2_ns,"
+       "avx512_ns");
   for(i=0; i<(int)(sizeof(workloads)/sizeof(Work)); i++){
-    if( argc==5 && strcmp(argv[4],"short")==0 && i>3 ) break;
-    if( argc==5 && strcmp(argv[4],"extra")==0
+    const char *z = argc==5 ? argv[4] : "";
+    const Work *w = &workloads[i];
+    if( (strncmp(w->zName,"small_",6)==0)!=(strcmp(z,"tiny")==0) ){
+      continue;
+    }
+    if( (w->kind==BUDGET)!=(strcmp(z,"budget")==0) ) continue;
+    if( strcmp(z,"scans")==0 && strncmp(w->zName,"group_",6)==0 ){
+      continue;
+    }
+    if( strcmp(z,"short")==0 && i>3 ) break;
+    if( strcmp(z,"extra")==0
      && (i<4 || (i>13 && strcmp(workloads[i].zName,"group_by")!=0))
     ) continue;
-    measure(&workloads[i],mode,trials);
+    measure(w,mode,trials);
   }
   OK(sqlite3_close(db));
   return 0;

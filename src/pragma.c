@@ -1181,13 +1181,20 @@ void sqlite3Pragma(
 #ifndef SQLITE_OMIT_FLAG_PRAGMAS
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
-    pParse->nMem = 11;
-    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiii",
+    int i = db->colScan.iClass;
+    pParse->nMem = 21;
+    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
         (int)db->colScan.nStream, (int)db->colScan.nFallback,
         db->colScan.nByte, db->colScan.nBatch, db->colScan.zKernel,
         db->colScan.nEntry, (int)db->colScan.nEvict,
-        (int)db->colScan.nGroup, (int)db->colScan.nReal);
+        (int)db->colScan.nGroup, (int)db->colScan.nReal,
+        (int)db->colScan.nBypass, (int)db->colScan.nProbe,
+        (int)db->colScan.nReject, (int)db->colScan.nBudget,
+        (int)db->colScan.nDefer, (int)db->colScan.nTune,
+        db->colScan.zDecision, db->colScan.nEstimate,
+        i<0 ? 0 : db->colScan.aTime[i][0],
+        i<0 ? 0 : db->colScan.aTime[i][1]);
     break;
   }
 #endif
@@ -1212,6 +1219,10 @@ void sqlite3Pragma(
       }else{
         db->flags &= ~mask;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
+        if( mask==SQLITE_ColumnAdapt ){
+          memset(db->colScan.aTime,0,sizeof(db->colScan.aTime));
+          db->colScan.pending.iRoot = 0;
+        }
         if( mask & (SQLITE_ColumnScan|SQLITE_ColumnReuse) ){
           sqlite3ColumnScanClear(db);
         }

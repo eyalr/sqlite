@@ -9,6 +9,7 @@ the query plan, and reads ordinary B-tree records.
 ```sql
 SELECT sqlite_compileoption_used('ENABLE_COLUMN_SCAN');
 PRAGMA column_scan = ON;
+PRAGMA column_scan_adaptive = ON;      -- optional, defaults to OFF
 PRAGMA column_scan;                    -- expect one row containing 1
 BEGIN;
 SELECT sum(y) FROM t WHERE x < 100;
@@ -70,6 +71,67 @@ records. A failed projection can occupy a cache slot with no blocks to
 avoid repeating a late fallback. No partial result is published. Errors
 from B-tree operations and interrupts propagate.
 
+## Adaptive planning
+
+`PRAGMA column_scan_adaptive=ON` is optional and defaults to OFF. It
+requires `column_scan=ON`. It neither enables cross-transaction reuse
+nor changes index selection. The decision is made in the VDBE after
+the normal planner has chosen an eligible full scan. A cache hit skips
+the estimate and sampling steps entirely.
+
+1. On a miss, estimate the row count from the leftmost B-tree path using
+   `sqlite3BtreeRowCountEst()`. The estimate can be wrong, especially
+   for unevenly filled pages. It only affects plan selection. The normal
+   path handles estimates above INT_MAX. Below 128 input rows for a
+   numeric scan or 16 for grouping, prefer ordinary SQLite on first use.
+   If retention is available, a second request for that projection can
+   justify packing even a tiny table.
+2. Check the first and last records before allocating any blocks. At
+   estimates of at least 4,096 rows, seek to three interior points at
+   quarters of the signed rowid span. Gaps may make the samples cluster.
+   Reject unsupported records and group keys already spanning more than
+   32 values. Save a negative entry only when retention is available and
+   there is a free slot. These extra seeks can cost more on cold storage.
+   Rewind before scanning. A sample cannot establish that every record
+   qualifies, so the decoder still checks every row. A late unsampled
+   exception can still require the ordinary scan as well.
+3. Estimate the number of blocks using the packed width and batch size.
+   If one projection alone exceeds the byte budget, stream it from the
+   start. If a new projection would evict an existing one, stream on the
+   first request and permit admission on a repeat. The connection keeps
+   a single pending key. Hits do not replace it. A different deferred
+   request replaces it, and an ordinary admission or cache invalidation
+   clears it. The hard memory and row limits are enforced independently.
+
+These thresholds are conservative heuristics for this prototype. They
+are not cost estimates derived from ANALYZE. Turning off adaptive mode
+clears its pending request and calibration measurements. Retained
+projections remain valid under the ordinary retention rules.
+
+## Measuring SIMD width
+
+On Linux x86-64 builds with both SIMD kernels, a monotonic clock and
+runtime AVX2 and AVX-512F support, keep separate measurements for SUM
+and COUNT on integer, REAL and grouped inputs. For the first sufficiently
+large scan in each class, compare both implementations on the same seven
+full blocks that have at least half their pairs present. Require at least
+eight estimated blocks on a miss or eight retained blocks on a hit before
+trying. The order of the timed calls alternates. One call uses a private
+copy of the aggregate state. Both results must agree before continuing.
+
+The AVX2 median must be at least 5% lower to displace AVX-512F. The
+selected kernel processes remaining blocks and future scans in that class.
+The timings exclude B-tree traversal, decoding, allocations and the
+comparison of results. They describe a local block reduction, so they do
+not guarantee the fastest whole query. Measurements persist across read
+transactions on the connection. Toggle `column_scan_adaptive` off and on
+to retrain after moving to different hardware. The counters are cumulative.
+
+When training is unavailable, incomplete or disabled, use the widest
+supported kernel, with the existing scalar path for unfiltered REAL sums
+and targets without an explicit SIMD implementation. Forced portable and
+AVX2-only builds do not try to run an unavailable kernel.
+
 ## Memory and lifetime
 
 In the default mode, autocommit uses one scratch block. An explicit
@@ -96,7 +158,7 @@ A reader already in a WAL transaction continues to see its own snapshot.
 This relies on SQLite's normal cache coherency checks.
 
 A write transaction on main, replacing or closing the main B-tree,
-disabling either pragma, `PRAGMA shrink_memory` or
+disabling column_scan or column_scan_reuse, `PRAGMA shrink_memory` or
 `sqlite3_db_release_memory()` discards all entries. A local rollback
 does not restore them.
 
@@ -125,6 +187,22 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | evictions | Entries displaced by slot or byte pressure |
 | grouped | Successful grouped scans |
 | real_scans | Successful scans with a REAL input |
+| bypasses | Size-based decisions to run ordinary bytecode |
+| probes | Scans that started validation sampling |
+| rejections | Samples that ruled out packing |
+| budget_streams | Plans to stream because the estimate exceeded the cap |
+| deferred | Plans to stream to avoid displacing retained data |
+| calibrations | Completed comparisons of the two SIMD widths |
+| decision | Decision on the last eligible attempt |
+| estimated_rows | Last estimate, capped at INT_MAX, or 0 without an estimate |
+| avx2_ns | Median block time for the last class, or 0 if unavailable |
+| avx512_ns | Corresponding AVX-512F time in nanoseconds |
+
+The first eleven fields retain their original order. The decision is
+`size`, `rejected`, `negative`, `budget`, `deferred`, `stream`, `build`,
+`hit`, `fallback`, `empty` or `error`. A query that never matches a scan
+leaves the previous decision in place. A probe rejection is separate
+from a fallback after packing has started.
 
 FULLSCAN_STEP counts logical steps. VM_STEP counts executed opcodes.
 EXPLAIN QUERY PLAN describes the ordinary plan, including a possible
@@ -147,6 +225,7 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./stock-bench sample.db stock 7 > stock.csv
 ./modified-bench sample.db off 7 > off.csv
 ./modified-bench sample.db on 7 > on.csv
+./modified-bench sample.db adaptive 7 > adaptive.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -158,7 +237,11 @@ timing and clears it afterwards. The update workload rolls back.
 The benchmark uses a warm pager and excludes database creation, initial
 SQL preparation and durable commit latency. Pass a final argument of
 `short` for the original four scan cases or `extra` for the eleven
-cases comparing projection reuse, grouped and REAL workloads.
+cases comparing projection reuse, grouped and REAL workloads. Use
+`tiny` with a 31-row database to study short scans, or `budget` with a
+1,000,003-row database and a 10 MiB cap to test cache pressure. The
+default run also exercises one new projection followed by four existing
+ones. Its four initial fills occur outside the timer.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use
