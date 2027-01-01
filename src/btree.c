@@ -2066,6 +2066,7 @@ static int decodeFlags(MemPage *pPage, int flagByte){
       pPage->intKeyLeaf = 1;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
       pPage->iRowidBase = 0;
+      pPage->rowidStep = pPage->rowidShift = 0;
 #endif
       pPage->xCellSize = cellSizePtrTableLeaf;
       pPage->xParseCell = btreeParseCellPtr;
@@ -5921,37 +5922,60 @@ int sqlite3BtreeLast(BtCursor *pCur, int *pRes){
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
 /*
-** Predict the child of a frequently searched interior table page. Sample
-** 16 evenly spaced separators, truncating distances from the first key
-** to their high 15 bits. Unsigned distances cover the full rowid domain.
+** Pack 16 evenly spaced separators. If the full range would compress
+** the inner 14 samples into a single bin, scale those samples instead
+** and saturate the endpoints. Unsigned spans cover all signed rowids.
 */
+static SQLITE_NOINLINE void btreeSampleRowids(
+  struct RowidSketch *s,
+  MemPage *pPage
+){
+  i64 a[16];
+  int i;
+  u64 span, inner;
+  for(i=0; i<16; i++){
+    int k = i*(pPage->nCell-1)/15;
+    a[i] = sqlite3VarintValue(findCellPastPtr(pPage,k));
+  }
+  s->base = a[0];
+  span = (u64)a[15] - (u64)a[0];
+  inner = (u64)a[14] - (u64)a[1];
+  if( (span>>15)>inner ){
+    s->base = a[1];
+    span = inner;
+  }
+  s->shift = 0;
+  while( span>0x7fff ){ span >>= 1; s->shift++; }
+  for(i=0; i<16; i++){
+    u64 x = ((u64)a[i] - (u64)s->base)>>s->shift;
+    if( x>0x7fff ) x = i ? 0x7fff : 0;
+    s->a[i] = (u16)(0x8000 | x);
+  }
+  s->miss = 0;
+}
+
+/* Predict the child of a frequently searched interior table page. */
 static int btreeRowidChild(Btree *p, MemPage *pPage, i64 key){
-  const u64 guard = 0x8000800080008000ULL;
   const u64 ones = 0x0001000100010001ULL;
   struct RowidSketch *s = &p->aSketch[pPage->pgno & 3];
   int last = pPage->nCell-1;
   int i, r;
   u64 x;
 
+  /* Give a colliding page a second home without enlarging the cache. */
+  if( s->pgno && s->pgno!=pPage->pgno ){
+    struct RowidSketch *alt = &p->aSketch[(pPage->pgno+1) & 3];
+    if( alt->pgno==0 || alt->pgno==pPage->pgno ) s = alt;
+  }
   if( s->pgno!=pPage->pgno || s->nCell!=pPage->nCell ){
     s->pgno = pPage->pgno;
     s->nCell = pPage->nCell;
     s->shift = 64;  /* Wait for a second visit before sampling */
     return -1;
   }
-  if( s->shift==64 ){
-    s->base = sqlite3VarintValue(findCellPastPtr(pPage,0));
-    x = (u64)sqlite3VarintValue(findCellPastPtr(pPage,last)) - (u64)s->base;
-    s->shift = 0;
-    while( x>0x7fff ){ x >>= 1; s->shift++; }
-    for(i=0; i<16; i++){
-      int k = i*last/15;
-      x = (u64)sqlite3VarintValue(findCellPastPtr(pPage,k)) - (u64)s->base;
-      s->a[i] = (u16)(0x8000 | (x>>s->shift));
-    }
-    s->miss = 0;
-  }
-  if( s->miss>=3 ) return -1;
+  if( s->shift==64 ) btreeSampleRowids(s, pPage);
+  /* Allow short runs of misses in the two outer sample intervals. */
+  if( s->miss>=8 ) return -1;
 
   /* Subtraction clears a guard iff the sample is smaller than the query.
   ** No lane borrows. Sum the flags horizontally for a rank in 0..16. */
@@ -5963,7 +5987,7 @@ static int btreeRowidChild(Btree *p, MemPage *pPage, i64 key){
     for(i=0; i<16; i+=4){
       u64 a;
       memcpy(&a, &s->a[i], sizeof(a));
-      sum += (~(a-query) & guard)>>15;
+      sum += (~(a-query)>>15) & ones;
     }
     r = (int)((sum*ones)>>48);
 
@@ -5992,6 +6016,31 @@ static int btreeRowidChild(Btree *p, MemPage *pPage, i64 key){
   }
   s->miss++;
   return -1;
+}
+
+/* Learn the spacing on the first successful nonzero slot. The scale
+** fits in two bytes of the in-memory page header. Shift wide rowids
+** before taking the low word, so equal low words can still be useful. */
+static SQLITE_NOINLINE void btreeRowidScale(MemPage *pPage, i64 key, int i){
+  CellInfo first;
+  u64 step;
+  btreeParseCell(pPage, 0, &first);
+  step = ((u64)key - (u64)first.nKey)/i;
+  while( step>255 ){
+    step >>= 1;
+    pPage->rowidShift++;
+  }
+  pPage->rowidStep = (u8)step;
+  pPage->iRowidBase = (u32)((u64)first.nKey >> pPage->rowidShift);
+}
+
+/* The caller bounds the slot and checks the actual signed rowid. */
+static u32 btreeRowidSlot(MemPage *pPage, i64 key){
+  u32 step = pPage->rowidStep;
+  u32 d;
+  if( step<=1 ) return (u32)key - pPage->iRowidBase;
+  d = (u32)((u64)key >> pPage->rowidShift) - pPage->iRowidBase;
+  return (d+step/2)/step;
 }
 #endif
 
@@ -6026,9 +6075,7 @@ int sqlite3BtreeTableMoveto(
 ){
   int rc;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  int useSketch = !biasRight
-               && (pCur->pBtree->db->flags & SQLITE_ColumnScan)!=0;
-  int useHint = useSketch && (pCur->curFlags & BTCF_WriteFlag)!=0;
+  int useHint = !biasRight && (pCur->pBtree->db->flags & SQLITE_ColumnScan)!=0;
 #endif
 
   assert( cursorOwnsBtShared(pCur) );
@@ -6073,7 +6120,7 @@ int sqlite3BtreeTableMoveto(
   /* Try a nearby row on the current leaf before releasing the path.
   ** A miss falls through to moveToRoot(), which resets the cell cache. */
   if( useHint && pCur->eState==CURSOR_VALID && pCur->pPage->intKeyLeaf ){
-    u32 i = (u32)intKey - pCur->pPage->iRowidBase;
+    u32 i = btreeRowidSlot(pCur->pPage, intKey);
     if( i<pCur->pPage->nCell ){
       pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidOvfl);
       pCur->ix = (u16)i;
@@ -6126,18 +6173,16 @@ int sqlite3BtreeTableMoveto(
     assert( biasRight==0 || biasRight==1 );
     idx = upr>>(1-biasRight); /* idx = biasRight ? upr : (lwr+upr)/2; */
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-    if( useSketch && !pPage->leaf && pPage->nCell>=64 ){
+    if( useHint && !pPage->leaf && pPage->nCell>=64 ){
       int i = btreeRowidChild(pCur->pBtree, pPage, intKey);
       if( i>=0 ){
         lwr = i;
         goto moveto_table_next_layer;
       }
     }
-    /* On dense leaves a previous cursor's rowid minus its slot predicts
-    ** the slot for this rowid. A stale hint only changes the first probe
-    ** of the binary search. Unsigned subtraction permits wraparound. */
+    /* A stale leaf prediction only changes the first binary search probe. */
     if( useHint && pPage->intKeyLeaf ){
-      u32 i = (u32)intKey - pPage->iRowidBase;
+      u32 i = btreeRowidSlot(pPage, intKey);
       if( i<pPage->nCell ) idx = i;
     }
 #endif
@@ -6166,7 +6211,9 @@ int sqlite3BtreeTableMoveto(
           goto moveto_table_next_layer;
         }else{
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-          if( useHint ) pPage->iRowidBase = (u32)intKey - idx;
+          if( useHint && pPage->rowidStep==0 && idx>0 ){
+            btreeRowidScale(pPage, intKey, idx);
+          }
 #endif
           pCur->curFlags |= BTCF_ValidNKey;
           pCur->info.nKey = nCellKey;

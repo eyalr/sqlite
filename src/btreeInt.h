@@ -274,6 +274,9 @@ struct MemPage {
   u8 isInit;           /* True if previously initialized. MUST BE FIRST! */
   u8 intKey;           /* True if table b-trees.  False for index b-trees */
   u8 intKeyLeaf;       /* True if the leaf of an intKey table */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  u8 rowidShift;       /* Low bits omitted from the rowid hint */
+#endif
   Pgno pgno;           /* Page number for this page */
   /* Only the first 8 bytes (above) are zeroed by pager.c when a new page
   ** is allocated. All fields that follow must be initialized before use */
@@ -282,6 +285,9 @@ struct MemPage {
   u8 childPtrSize;     /* 0 if leaf==1.  4 if leaf==0 */
   u8 max1bytePayload;  /* min(maxLocal,127) */
   u8 nOverflow;        /* Number of overflow cell bodies in aCell[] */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  u8 rowidStep;        /* Approximate spacing of shifted keys, 0 if unknown */
+#endif
   u16 maxLocal;        /* Copy of BtShared.maxLocal or BtShared.maxLeaf */
   u16 minLocal;        /* Copy of BtShared.minLocal or BtShared.minLeaf */
   u16 cellOffset;      /* Index in aData of first cell pointer */
@@ -291,7 +297,7 @@ struct MemPage {
   u16 aiOvfl[4];       /* Insert the i-th overflow cell before the aiOvfl-th
                        ** non-overflow cell */
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  u32 iRowidBase;      /* Low 32 bits of rowid minus cell index, a hint */
+  u32 iRowidBase;      /* Predicted shifted rowid of cell zero, low 32 bits */
 #endif
   u8 *apOvfl[4];       /* Pointers to the body of overflow cells */
   BtShared *pBt;       /* Pointer to BtShared that this page is part of */
@@ -358,7 +364,7 @@ struct Btree {
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   struct RowidSketch {
     u16 a[16];       /* Guarded samples of interior separator keys */
-    i64 base;        /* First separator at sampling time */
+    i64 base;        /* First separator used for scaling */
     Pgno pgno;       /* Page number (hints only, never page pointers) */
     u16 nCell;       /* Separator count */
     u8 shift;        /* Bits dropped from distances, or 64 if cold */

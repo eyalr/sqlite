@@ -554,23 +554,28 @@ main write rollback or a failed second commit phase clears the cache.
 Disabling column scans or reuse, `PRAGMA shrink_memory` and
 `sqlite3_db_release_memory()` also discard all entries.
 
-### Write cursor locality
+### Rowid cursor locality
 
-With `column_scan=ON`, a write cursor seeking an integer rowid can
-reuse the position learned by an earlier seek on the same table leaf.
-This works with or without `column_scan_reuse`. No extra SQL setting
-is required. The existing same-key, adjacent-key and right-biased
+With `column_scan=ON`, reads and writes can reuse a position learned
+by an earlier seek on the same table leaf. This works with or without
+`column_scan_reuse`. The existing same-key, adjacent-key and right-biased
 searches keep their usual behavior.
 
-A successful search records the low 32 bits of the rowid minus the
-cell index in the in-memory page header. Dense rowids often have the
-same difference throughout a leaf. For example, if rowid 500 was at
-slot 10, rowid 503 might be at slot 13. SQLite bounds-checks that slot
-and compares the full signed rowid. If a live cursor finds an exact
-match on its current leaf, it keeps its path. Otherwise SQLite descends
-from the root as usual. The hint on the destination leaf can choose
-the first probe of the binary search. A gap, page edit, rollback or
-collision in the low bits can make a prediction miss.
+The first successful seek to a nonzero slot estimates the spacing
+between keys from that rowid and the first rowid on the leaf. If the
+spacing exceeds 255, SQLite drops enough low bits to make it fit in
+one byte. It records the shift, spacing and low 32 bits of the shifted
+first key. The two new bytes fit in existing page-header padding on
+the tested 64-bit build. Dense keys need just a subtraction. Larger
+steps use the rounded distance divided by the step. For example, a
+leaf starting at 101 with a stride of 17 predicts slot 5 for 186.
+
+SQLite bounds-checks the predicted slot and compares the complete
+signed rowid. If a live cursor finds an exact match on its current
+leaf, it keeps its path. Otherwise it descends from the root as usual.
+On the destination leaf, the prediction only changes the first probe
+of the binary search. Gaps, page edits, rollback and collisions in
+the low bits can make predictions miss.
 
 The hint holds no pointers. It never keeps a page pinned, opens a new
 cursor or queues a write. A reset still closes the statement's cursors.
@@ -589,8 +594,13 @@ first separator greater than or equal to the requested rowid, or the
 rightmost child if all separators are smaller.
 
 On a repeat visit to a page with at least 64 separators, SQLite samples
-16 evenly spaced separators including both ends. It subtracts the first
-rowid and shifts all distances by the same amount to fit in 15 bits.
+16 evenly spaced separators including both ends. It chooses a base
+and shifts all distances by the same amount to fit in 15 bits. Normally
+the base is the first separator. If the inner 14 samples span less
+than the full range divided by 32768 (rounded down), the second
+separator becomes the base. SQLite scales the inner samples and
+clips the outer values that fall outside the representable range.
+This preserves useful differences when extreme keys dominate the span.
 Four such values fit in a 64-bit word with one guard bit each. The
 guarded subtraction compares the query with all four samples without a
 borrow between fields. SQLite counts the smaller samples and interpolates
@@ -601,17 +611,23 @@ use a common shift and can tie. Only the current page can establish
 the correct child. SQLite verifies that the preceding separator is
 strictly smaller and the following separator is at least the requested
 rowid, wherever those neighbors exist. A failed check resumes ordinary
-binary search. Three consecutive misses stop predictions for that entry
+binary search. Eight consecutive misses stop predictions for that entry
 until replacement or a change in the separator count. This can happen
 when rowids are highly skewed or the page has been rewritten.
 
 A build with `SQLITE_ENABLE_COLUMN_SCAN` reserves four entries per B-tree
 handle, 192 bytes total on the tested 64-bit build, even when the mode
-is off. These entries contain no pointers or child page numbers. Their
+is off. The page number selects a preferred slot. If a different page
+occupies it, the next slot can serve an existing match or take a new
+entry if empty. This avoids some conflicts between hot roots.
+These entries contain no pointers or child page numbers. Their
 contents can go stale across eviction, rollback or a change of snapshot
 without affecting the result. The hint does not apply to right-biased
 searches, index keys or WITHOUT ROWID keys. It makes no change to the
 SQL interface, disk format, ordering of writes or transaction handling.
+
+See the [adversarial benchmarks](rowidbench.md) for workloads that
+test page collisions, spacing, skew and aggregate limits.
 
 ## Hardware and counters
 
