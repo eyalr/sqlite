@@ -1497,4 +1497,101 @@ ifcapable vtab {
     list [llength $actual] [expr {$actual eq $expected}]
   } {39 1}
 }
+
+# Reuse one prepared UPDATE before and after the target column enters
+# the cache. A change to the pending input must cancel admission too.
+do_test 25.1 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA column_scan=ON;
+    PRAGMA column_scan_reuse=ON;
+    PRAGMA column_scan_shared=ON;
+    CREATE TABLE mask(a,b,c);
+    INSERT INTO mask VALUES(1,10,100),(2,20,200);
+    SELECT sum(b) FROM mask WHERE a<3;
+    BEGIN;
+  }
+  for {set i 0} {$i<10} {incr i} {
+    db eval {UPDATE mask SET c=c+1}
+  }
+  db eval COMMIT
+  set a [db one {SELECT sum(b) FROM mask WHERE a<3}]
+  set how [lindex [colstats] 17]
+  set c [db one {SELECT sum(c) FROM mask WHERE a<3}]
+  db eval {UPDATE mask SET c=c+1}
+  set d [db one {SELECT sum(c) FROM mask WHERE a<3}]
+  list $a $how $c $d [lindex [colstats] 17]
+} {30 hit 320 322 partial}
+do_test 25.2 {
+  db eval {
+    PRAGMA shrink_memory;
+    PRAGMA column_scan_adaptive=ON;
+    SELECT sum(b) FROM mask;
+    UPDATE mask SET b=b+1;
+  }
+  set a [db one {SELECT sum(b) FROM mask}]
+  set how [lindex [colstats] 17]
+  db eval {UPDATE mask SET c=0}
+  set b [db one {SELECT sum(b) FROM mask}]
+  set how2 [lindex [colstats] 17]
+  db eval {PRAGMA column_scan_adaptive=OFF}
+  list $a $how $b $how2
+} {32 size 32 build}
+do_test 25.3 {
+  db eval {
+    CREATE TABLE same(a,b,c);
+    INSERT INTO same VALUES(5,50,0);
+    SELECT sum(a) FROM mask;
+    SELECT sum(a) FROM same;
+    UPDATE same SET a=6;
+    UPDATE mask SET c=c+1;
+  }
+  set a [db one {SELECT sum(a) FROM mask}]
+  set how [lindex [colstats] 17]
+  db eval {UPDATE mask SET a=a+1}
+  set b [db one {SELECT sum(a) FROM mask}]
+  list $a $how $b [lindex [colstats] 17] [db one {SELECT sum(a) FROM same}]
+} {3 hit 5 build 6}
+# The same bit can stand for two fields. Removing one must preserve
+# the bit for the other, even if it is in a later mask word.
+if {[sqlite3_limit db SQLITE_LIMIT_COLUMN -1]>=65} {
+  do_test 25.4 {
+    set cols {}
+    for {set i 0} {$i<65} {incr i} {lappend cols c$i}
+    db eval "CREATE TABLE folded([join $cols ,])"
+    db eval {
+      INSERT INTO folded(c0,c32,c64) VALUES(1,2,3);
+      SELECT sum(c0) FROM folded;
+      SELECT sum(c32) FROM folded;
+      SELECT sum(c64) FROM folded;
+      UPDATE folded SET c32=4;
+      UPDATE folded SET c1=5,c63=6;
+    }
+    set n [lindex [colstats] 7]
+    set a [db one {SELECT sum(c64) FROM folded}]
+    set how [lindex [colstats] 17]
+    db eval {UPDATE folded SET c64=7}
+    set b [db one {SELECT sum(c64) FROM folded}]
+    set how2 [lindex [colstats] 17]
+    set c [db one {SELECT sum(c0) FROM folded}]
+    list $n $a $how $b $how2 $c [lindex [colstats] 17]
+  } {2 3 hit 7 build 1 hit}
+}
+# A direct schema write must clear all projections, even if the
+# assigned field number does not occur in any cached input.
+do_test 25.5 {
+  db eval {
+    PRAGMA shrink_memory;
+    SELECT sum(a) FROM mask;
+    SELECT sum(a) FROM same;
+    PRAGMA writable_schema=ON;
+  }
+  set n [lindex [colstats] 7]
+  db eval {
+    UPDATE sqlite_schema SET sql=sql WHERE name='mask';
+    PRAGMA writable_schema=OFF;
+  }
+  list $n [lindex [colstats] 7]
+} {2 0}
 finish_test

@@ -4651,12 +4651,23 @@ case OP_OpenWrite:
       assert( p2>=2 );
     }
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-    /* All main table writes through a cursor, including incremental
-    ** BLOB writes, open it here. Other writable cursors are transient. */
-    if( iDb==0 ){
-      const u32 *a = pOp->p4type==P4_INTARRAY ? pOp->p4.ai : 0;
-      if( a ) nField = a[1];
-      sqlite3ColumnScanInvalidate(db,p2,a);
+    /* Only rowid tables in main have projections. Skip the cache walk
+    ** when no word of the SET mask can touch a retained input. */
+    if( iDb==0 && pOp->p4type!=P4_KEYINFO ){
+      u32 m = db->colScan.mUsed;
+      if( pOp->p4type==P4_INTARRAY ){
+        const u32 *a = pOp->p4.ai;
+        u32 i;
+        nField = a[1];
+        for(i=2; m && i<=a[0]; i++){
+          if( m & a[i] ){
+            sqlite3ColumnScanInvalidate(db,p2,a);
+            break;
+          }
+        }
+      }else if( m ){
+        sqlite3ColumnScanInvalidate(db,p2,0);
+      }
     }
 #endif
   }else{

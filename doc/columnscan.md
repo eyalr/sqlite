@@ -529,6 +529,16 @@ can leave x available for a partial fill. Each trigger or cascading
 action uses its own write cursors. Even an assignment of a column to
 itself or a write that matches no rows can invalidate that column.
 
+Each connection keeps a 32-bit summary of the fields used by cached
+entries and pending admission. Field i sets bit (i modulo 32). When no
+word in the SET mask overlaps this summary, OpenWrite skips the cache
+walk. Otherwise it checks the table root and full field numbers, then
+rebuilds the summary from the surviving entries. For example, after
+discarding the only entry that uses y, repeated writes to y can skip
+the walk. Tables share the summary. Fields 32 positions apart share a
+bit, and eviction can leave a bit set. These cases can cause an extra
+check without discarding unrelated entries.
+
 Without a mask, opening a main table for writing discards all its
 entries. This includes inserts, UPSERT, deletes, rowid changes, possible
 replacement of another row, updates of tables with generated columns,

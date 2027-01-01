@@ -1107,9 +1107,10 @@ void sqlite3Update(
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
     /* A delete or a rowid change breaks positional alignment. Generated
-    ** fields may be recomputed and virtual columns change field numbers. */
+    ** fields may be recomputed and virtual columns change field numbers.
+    ** Writes to the schema always invalidate the entire cache. */
     if( (db->flags & SQLITE_ColumnReuse)!=0 && iDb==0 && HasRowid(pTab)
-     && !pUpsert && !chngKey && !bReplace && hasFK<=1
+     && pTab->tnum>SCHEMA_ROOT && !pUpsert && !chngKey && !bReplace && hasFK<=1
      && (pTab->tabFlags & TF_HasGenerated)==0
     ){
       updateColumnMask(pParse,pTab,iDataCur,aXRef);

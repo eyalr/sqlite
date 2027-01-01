@@ -1758,6 +1758,7 @@ struct sqlite3 {
       int nByte;                 /* Bytes used by this projection */
     } a[8];                      /* Four pairs or eight mixed entries */
     u32 iVersion;                /* Main B-tree data version */
+    u32 mUsed;                   /* Possible input columns, modulo 32 */
     int nEntry;                  /* Number of occupied slots */
     int nByte;                   /* Total bytes of retained blocks */
     int nInt;                    /* L1 target for two integer vectors */

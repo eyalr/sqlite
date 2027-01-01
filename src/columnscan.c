@@ -159,6 +159,14 @@ static void columnDrop(sqlite3 *db, int i){
   if( i<n ) memmove(p,p+1,(n-i)*sizeof(*p));
 }
 
+/*
+** Fold all roots and all 32-column words together. Extra bits (including
+** bits left over after eviction) only cause an extra exact check.
+*/
+static u32 columnBits(const ColumnProjection *p){
+  return MASKBIT32(p->iX & 31) | MASKBIT32(p->iY & 31);
+}
+
 /* A shared column uses the same physical field for both inputs.
 ** A pair or group summary depends on both fields. */
 static int columnAffected(ColumnProjection *p, Pgno root, const u32 *a){
@@ -175,13 +183,20 @@ static int columnAffected(ColumnProjection *p, Pgno root, const u32 *a){
 ** No new entries are built during a write transaction.
 */
 void sqlite3ColumnScanInvalidate(sqlite3 *db, Pgno iRoot, const u32 *a){
+  ColumnProjection *p = &db->colScan.pending;
+  u32 m = 0;
   int i;
-  if( columnAffected(&db->colScan.pending,iRoot,a) ){
-    db->colScan.pending.iRoot = 0;
-  }
+  if( columnAffected(p,iRoot,a) ) p->iRoot = 0;
+  if( p->iRoot ) m = columnBits(p);
   for(i=db->colScan.nEntry-1; i>=0; i--){
-    if( columnAffected(&db->colScan.a[i],iRoot,a) ) columnDrop(db,i);
+    p = &db->colScan.a[i];
+    if( columnAffected(p,iRoot,a) ){
+      columnDrop(db,i);
+    }else{
+      m |= columnBits(p);
+    }
   }
+  db->colScan.mUsed = m;
   assert( db->colScan.nEntry || db->colScan.nByte==0 );
 }
 
@@ -190,12 +205,15 @@ static int columnSame(ColumnProjection *p, Pgno root, ColumnQuery *q){
       && p->flags==q->flags && p->iMod==q->iMod;
 }
 
-static void columnKeySet(ColumnProjection *p, Pgno root, ColumnQuery *q){
+static void columnKeySet(
+  sqlite3 *db, ColumnProjection *p, Pgno root, ColumnQuery *q
+){
   p->iRoot = root;
   p->iX = q->iX;
   p->iY = q->iY;
   p->flags = q->flags;
   p->iMod = q->iMod;
+  db->colScan.mUsed |= columnBits(p);
 }
 
 /* A hit moves the projection to the front, including negative entries
@@ -255,7 +273,7 @@ static void columnSave(
   ColumnProjection *a = db->colScan.a;
   columnMakeRoom(db,nByte,1);
   memmove(a+1,a,db->colScan.nEntry*sizeof(*a));
-  columnKeySet(a,root,q);
+  columnKeySet(db,a,root,q);
   a->pList = pList;
   a->nByte = nByte;
   db->colScan.nByte += nByte;
@@ -1133,7 +1151,7 @@ static int columnPlan(
   if( n>INT_MAX || (n>=0 && n<(q->pGroup ? 16 : 128)
    && (!*pRetain || !columnSame(&db->colScan.pending,root,q))) ){
     if( *pRetain && n<=INT_MAX ){
-      columnKeySet(&db->colScan.pending,root,q);
+      columnKeySet(db,&db->colScan.pending,root,q);
     }
     db->colScan.nBypass++;
     db->colScan.zDecision = "size";
@@ -1159,7 +1177,7 @@ static int columnPlan(
          && !columnSame(&db->colScan.pending,root,q)
   ){
     *pRetain = 0;
-    columnKeySet(&db->colScan.pending,root,q);
+    columnKeySet(db,&db->colScan.pending,root,q);
     db->colScan.nDefer++;
     db->colScan.zDecision = "deferred";
   }else{
