@@ -246,16 +246,35 @@ resolve every term, a subset, or none. This works with both layouts and
 with streaming, scalar, AVX2 and AVX-512F execution. Each REAL sum still
 receives the selected values in row order.
 
-For normalized integer less-than tests with a shared 16-bit addend,
-AVX-512F can reuse each load across groups of eight, four or two terms.
-Each signed 32-bit lane holds 256 times the sum plus the count. A selected
-row adds 256 times its signed value plus one. At most 255 rows may
-contribute to a lane, so the low eight bits never carry into the sum.
-The other 24 bits hold any sum from -8,355,840 through 8,355,585.
-Extract both fields before reducing the lanes. A partial vector uses
-the scalar loop. Blocks with 256 or more full vectors, wider addends,
-REALs and other comparisons use the existing kernels. No extra copy
-of the stored values or change to the cache key is needed.
+### Guarded integer accumulation
+
+For normalized integer less-than tests, AVX-512F can reuse each load
+across groups of eight, four or two filters. Each 32-bit lane holds a
+24-bit sum above an 8-bit count. Let D be the number of complete
+16-row vectors in this block. Require D < 256 so the count cannot
+carry into the sum. Scalar code processes the remaining rows.
+
+* For a signed 16-bit addend, add 256 times the value plus one for
+  each match. The signed sum lies between -8,355,840 and 8,355,585.
+  Recover it with an arithmetic shift. This path needs no range test
+  or baseline adjustment.
+* For a 32-bit addend on a full shared cache hit, use its own summary.
+  Let L and H be the block minimum and maximum. Check in 64 bits that
+  D times (H - L) is strictly below 2^24. For each match, use the
+  nonnegative difference from L in place of the value. Recover the
+  unsigned sum with a logical shift. The 16 sums together fit in 28
+  bits. Restore L times the filter's vector match count in 64 bits
+  before processing the scalar tail.
+
+For example, 1,024 rows give D = 64 and allow a span of 262,143.
+The bounds apply even if the filter selects neither endpoint. NULLs
+never contribute. Their zero placeholders can widen the stored range
+and make the test conservative. A paired block has a range for its
+filter, which cannot in general bound the addend. Use the ordinary
+kernels for missing summaries, excessive spans, large batches, REALs
+and other comparisons. Test each block independently, so one outlier
+cannot disable packing on the next block. The cached values, memory
+limit and projection keys are unchanged.
 
 ## Exact packed group totals
 

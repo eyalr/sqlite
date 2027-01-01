@@ -338,6 +338,15 @@ static void columnAvx2(ColumnQuery *q, const int *x, const int *y, int n){
 
 #ifndef SQLITE_COLUMN_SCAN_NO_AVX512
 __attribute__((target("avx512f")))
+static SQLITE_INLINE __m512i columnLoad16(const int *a, int i, int narrow){
+  if( narrow ){
+    const i16 *v = (const i16*)a;
+    return _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(v+i)));
+  }
+  return _mm512_loadu_si512(a+i);
+}
+
+__attribute__((target("avx512f")))
 static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
   __m512i bound = _mm512_set1_epi32(q->iBound);
   __m512i sum = _mm512_setzero_si512();
@@ -345,9 +354,7 @@ static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
   __m512i one = _mm512_set1_epi32(1);
   int i;
   for(i=0; i+16<=n; i+=16){
-    __m512i a = q->shortX ? _mm512_cvtepi16_epi32(_mm256_loadu_si256(
-                             (const __m256i*)((const i16*)x+i)))
-                          : _mm512_loadu_si512(x+i);
+    __m512i a = columnLoad16(x,i,q->shortX);
     __mmask16 m = q->bEq ? _mm512_cmpeq_epi32_mask(a,bound)
                          : _mm512_cmplt_epi32_mask(a,bound);
     if( q->bInvert ) m = (__mmask16)~m;
@@ -356,8 +363,7 @@ static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
     }
     cnt = _mm512_mask_add_epi32(cnt,m,cnt,one);
     if( q->bSum && q->shortY ){
-      __m256i v = _mm256_loadu_si256((const __m256i*)((const i16*)y+i));
-      sum = _mm512_mask_add_epi32(sum,m,sum,_mm512_cvtepi16_epi32(v));
+      sum = _mm512_mask_add_epi32(sum,m,sum,columnLoad16(y,i,1));
     }else if( q->bSum ){
       __m512i lo = _mm512_cvtepi32_epi64(columnLoad8(y,i,0));
       __m512i hi = _mm512_cvtepi32_epi64(columnLoad8(y,i+8,0));
@@ -372,14 +378,16 @@ static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
 }
 
 /*
-** Each lane accumulates (sum<<8) + count in two's complement. At most
-** 255 signed shorts contribute to a lane. The count cannot carry and
-** the signed sum fits in 24 bits. Split before reducing across lanes.
-** Keep the bounds in registers and share both loads across filters.
+** Each lane holds an 8-bit count below a 24-bit sum. At most 255
+** signed shorts contribute, so neither field overflows. For wider
+** inputs, subtract the block minimum and accumulate unsigned offsets
+** instead. Restore the minimum only for rows selected by each filter.
+** Split the fields before reducing across lanes.
 */
 __attribute__((target("avx512f")))
 static SQLITE_INLINE void columnPackLoop(
-  ColumnQuery **a, int k, const int *x, const int *y, int n
+  ColumnQuery **a, int k, const int *x, const int *y, int n,
+  const ColumnBlock *wide
 ){
   __m512i bound[COLUMN_MAX_AGG], acc[COLUMN_MAX_AGG];
   __m512i one = _mm512_set1_epi32(1);
@@ -391,12 +399,10 @@ static SQLITE_INLINE void columnPackLoop(
     acc[j] = _mm512_setzero_si512();
   }
   for(i=0; i+16<=n; i+=16){
-    __m512i key = a[0]->shortX ? _mm512_cvtepi16_epi32(_mm256_loadu_si256(
-                              (const __m256i*)((const i16*)x+i)))
-                               : _mm512_loadu_si512(x+i);
-    __m512i v = _mm512_cvtepi16_epi32(_mm256_loadu_si256(
-                              (const __m256i*)((const i16*)y+i)));
+    __m512i key = columnLoad16(x,i,a[0]->shortX);
+    __m512i v = columnLoad16(y,i,wide==0);
     __mmask16 valid = 0xffff;
+    if( wide ) v = _mm512_sub_epi32(v,_mm512_set1_epi32(wide->lo.i));
     if( mask ) valid = (__mmask16)~(mask[i/8] | (mask[i/8+1]<<8));
     v = _mm512_or_si512(_mm512_slli_epi32(v,8),one);
     for(j=0; j<k; j++){
@@ -406,35 +412,50 @@ static SQLITE_INLINE void columnPackLoop(
   }
   for(j=0; j<k; j++){
     __m512i cnt = _mm512_and_si512(acc[j],_mm512_set1_epi32(255));
-    a[j]->nMatch += _mm512_reduce_add_epi32(cnt);
-    a[j]->iSum += _mm512_reduce_add_epi32(_mm512_srai_epi32(acc[j],8));
+    int count = _mm512_reduce_add_epi32(cnt);
+    a[j]->nMatch += count;
+    if( wide ){
+      a[j]->iSum += (i64)wide->lo.i * count
+                  + _mm512_reduce_add_epi32(_mm512_srli_epi32(acc[j],8));
+    }else{
+      a[j]->iSum += _mm512_reduce_add_epi32(_mm512_srai_epi32(acc[j],8));
+    }
     columnTail(a[j],x,y,i,n);
   }
 }
 
-/* Use constant loop bounds for the common packet sizes. */
+/* Use constant loop bounds and keep the input width outside the loop. */
+__attribute__((target("avx512f")))
+static SQLITE_INLINE void columnPackBatch(
+  ColumnQuery **a, int k, const int *x, const int *y, int n,
+  const ColumnBlock *wide
+){
+  assert( k>=2 && k<=8 );
+  if( k==8 ) columnPackLoop(a,8,x,y,n,wide);
+  if( k&4 ) columnPackLoop(a,4,x,y,n,wide);
+  if( k&2 ) columnPackLoop(a+(k&4),2,x,y,n,wide);
+  if( k&1 ) columnAvx512(a[k-1],x,y,n);
+}
+
+/* Only a separately summarized addend supplies a valid range. Each
+** lane sees at most n/16 offsets. Check their worst-case sum in i64. */
 __attribute__((target("avx512f")))
 static void columnPacked(
-  ColumnQuery **a, int k, const int *x, const int *y, int n
+  ColumnQuery **a, int k, const int *x, const int *y, int n,
+  const ColumnBlock *by
 ){
   int i;
   for(i=0; i<k; i++){
     if( a[i]->bEq || a[i]->bInvert ) break;
   }
   if( i==k ){
-    if( k==8 ){
-      columnPackLoop(a,8,x,y,n);
+    if( a[0]->shortY ){
+      columnPackBatch(a,k,x,y,n,0);
       return;
     }
-    if( k>=4 ){
-      columnPackLoop(a,4,x,y,n);
-      a += 4;
-      k -= 4;
-    }
-    if( k>=2 ){
-      columnPackLoop(a,2,x,y,n);
-      a += 2;
-      k -= 2;
+    if( by && ((i64)by->hi.i - by->lo.i)*(n/16)<(1<<24) ){
+      columnPackBatch(a,k,x,y,n,by);
+      return;
     }
   }
   for(i=0; i<k; i++) columnAvx512(a[i],x,y,n);
@@ -1256,10 +1277,10 @@ static void columnEval(
     a[k++] = t;
   }
 #if defined(COLUMN_SCAN_X86) && !defined(SQLITE_COLUMN_SCAN_NO_AVX512)
-  if( k>1 && q->shortY && !(q->flags & COLUMN_REAL)
+  if( k>1 && !(q->flags & COLUMN_REAL)
    && q->kernel==columnAvx512 && n>=16 && n/16<256
   ){
-    columnPacked(a,k,x,y,n);
+    columnPacked(a,k,x,y,n,bx && bx!=by ? by : 0);
     return;
   }
 #endif

@@ -1095,7 +1095,11 @@ foreach shared {0 1} {
 }
 # Reject the entire loop on a mismatch, even in the last term.
 set i 0
-foreach other [list {count(*) FILTER (WHERE x<4)} {sum(y)}     {sum(y) FILTER (WHERE y<7)} {sum(r) FILTER (WHERE x<2)}     {sum(y) FILTER (WHERE x<1 AND y>0)} {max(y) FILTER (WHERE x<1)}     {sum(y+1) FILTER (WHERE x<2)} {sum(y) FILTER (WHERE x<NULL)}     [join $terms ,]] {
+foreach other [list {count(*) FILTER (WHERE x<4)} {sum(y)} \
+    {sum(y) FILTER (WHERE y<7)} {sum(r) FILTER (WHERE x<2)} \
+    {sum(y) FILTER (WHERE x<1 AND y>0)} {max(y) FILTER (WHERE x<1)} \
+    {sum(y+1) FILTER (WHERE x<2)} {sum(y) FILTER (WHERE x<NULL)} \
+    [join $terms ,]] {
   incr i
   do_test 17.2.$i {
     set sql "SELECT sum(y) FILTER (WHERE x<30), $other FROM f"
@@ -1113,4 +1117,47 @@ do_execsql_test 17.3 {
   DELETE FROM f;
   SELECT sum(y) FILTER (WHERE x<2), count(y) FILTER (WHERE x<3) FROM f;
 } {{} 0}
+
+# Test both sides of the packed offset limit. Most rows in a lane
+# match every filter. Two filters exclude both extrema of the block.
+set n [lindex [colstats] 5]
+set span [expr {16777215/($n/16)}]
+do_execsql_test 18.0 {
+  CREATE TABLE ranges(x INT, y INT, z INT);
+  WITH RECURSIVE seq(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<5*$n+12
+  ) INSERT INTO ranges SELECT
+    CASE i%16 WHEN 0 THEN 10 WHEN 1 THEN 4 ELSE 0 END,
+    CASE i/$n
+      WHEN 0 THEN CASE WHEN i%2 THEN 32767 ELSE -32768 END
+      WHEN 1 THEN -2147483648 +
+        CASE i%16 WHEN 0 THEN 0 WHEN 1 THEN $span ELSE $span-1 END
+      WHEN 2 THEN 2147483647 -
+        CASE i%16 WHEN 0 THEN $span+1 ELSE 0 END
+      WHEN 3 THEN CASE WHEN i%2 THEN 2147483647 ELSE -2147483648 END
+      ELSE 1000000000+i%65536 END,
+    CASE WHEN i%7 THEN i%100001 END FROM seq;
+} {}
+foreach shared {0 1} {
+  db eval "PRAGMA column_scan_shared=$shared"
+  foreach col {y z} {
+    set terms {}
+    for {set i 1} {$i<=8} {incr i} {
+      set op [expr {$i%3==0 ? "count" : "sum"}]
+      lappend terms "${op}($col) FILTER (WHERE x<$i)"
+      if {$i<2} continue
+      do_test 18.1.$shared.$col.$i {
+        set sql "SELECT [join $terms ,] FROM ranges"
+        db eval {PRAGMA column_scan=OFF}
+        set ref [db eval $sql]
+        db eval {PRAGMA column_scan=ON; BEGIN}
+        set first [db eval $sql]
+        set second [db eval $sql]
+        set decision [lindex [colstats] 17]
+        db eval COMMIT
+        list [expr {$ref eq $first && $ref eq $second}] $decision
+      } {1 hit}
+    }
+  }
+}
 finish_test
