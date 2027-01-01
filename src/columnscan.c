@@ -670,17 +670,42 @@ static SQLITE_INLINE void columnPut(
   }
 }
 
+/* Return the local record in a table leaf cell. Check offsets before
+** forming pointers. A multi-byte payload length needs up to nine bytes.
+** Skip the rowid without decoding it. Its ninth byte is always final. */
+static SQLITE_INLINE const u8 *columnRecord(
+  const BtColumnPage *p, const u8 *cell, u32 *pn
+){
+  u32 off = (cell[0]<<8) | cell[1];
+  const u8 *z, *end;
+  u32 n;
+  int i;
+  if( off<p->iFirst || off>=p->nUsable ) return 0;
+  z = p->aData + off;
+  end = p->aData + p->nUsable;
+  if( *z>=128 && end-z<9 ) return 0;
+  z += getVarint32(z,n);
+  if( n<2 || n>p->maxLocal || end-z<=n ) return 0;
+  end -= n;
+  for(i=0; z<end; i++){
+    if( *z++<128 || i==8 ){
+      *pn = n;
+      return z;
+    }
+  }
+  return 0;
+}
+
 /*
 ** Locate both fields before decoding either one. All accepted header
 ** entries are single bytes. Their combined length fits in a u32, so
 ** checking the final offset bounds every earlier field as well.
 */
 static SQLITE_INLINE int columnDecode(
-  BtCursor *c, ColumnQuery *q, ColumnBlock *b, int nBatch, ColumnBlock *b2
+  const u8 *z, u32 n, ColumnQuery *q, ColumnBlock *b, int nBatch,
+  ColumnBlock *b2
 ){
-  u32 n;
   u32 local, off, hdr, first;
-  const u8 *z = sqlite3BtreeColumnRecord(c,&n);
   int x = q->iX, y = q->iY;
   int rx = q->flags & COLUMN_REAL_X;
   int ry = q->flags & COLUMN_REAL_Y;
@@ -688,7 +713,6 @@ static SQLITE_INLINE int columnDecode(
   int tx, ty;
   ColumnValue a, d;
 
-  if( !z || n<2 ) return 0;
   hdr = off = z[0];
   if( hdr>=128 || hdr>n || last+1>=(int)hdr ) return 0;
   for(i=0; i<MIN(x,y); i++){
@@ -738,6 +762,45 @@ static SQLITE_INLINE int columnDecode(
 }
 
 /*
+** Decode a block in runs bounded by both the current leaf and the
+** remaining vector capacity. Do not allocate or call the B-tree while
+** using a borrowed page. Return false for an unsupported record. On
+** success *pRc is the result of advancing past the final run.
+*/
+static SQLITE_INLINE int columnLoad(
+  BtCursor *c, ColumnQuery *q, ColumnBlock *b, int nBatch,
+  ColumnBlock *b2, int *pRc
+){
+  int rc;
+  do{
+    BtColumnPage page;
+    int n = sqlite3BtreeColumnPage(c,&page);
+    int i;
+    if( !n ) return 0;
+    if( n>nBatch-b->nRow ) n = nBatch-b->nRow;
+    for(i=0; i<n; i++){
+      u32 size;
+      const u8 *z = columnRecord(&page,page.aCell+2*i,&size);
+      if( !z || !columnDecode(z,size,q,b,nBatch,b2) ) return 0;
+    }
+    if( !b2 ) b->nRow += n;
+    rc = sqlite3BtreeColumnNext(c,n);
+  }while( rc==SQLITE_OK && b->nRow<nBatch );
+  *pRc = rc;
+  return 1;
+}
+
+/* Admission samples leave the cursor on the record being tested. */
+static int columnSample(BtCursor *c, ColumnQuery *q, ColumnBlock *b){
+  BtColumnPage page;
+  const u8 *z;
+  u32 n;
+  if( !sqlite3BtreeColumnPage(c,&page) ) return 0;
+  z = columnRecord(&page,page.aCell,&n);
+  return z && columnDecode(z,n,q,b,0,0);
+}
+
+/*
 ** Sample both ends of the table. On larger tables, also try the rows
 ** nearest the quarter points of the rowid range. This is an admission
 ** check only. Every row is still validated during the forward scan.
@@ -749,10 +812,10 @@ static int columnProbe(BtCursor *c, ColumnQuery *q, i64 nEst){
   int rc, res;
   b.iMin = INT_MAX;
   b.iMax = INT_MIN;
-  if( !columnDecode(c,q,&b,0,0) ) return SQLITE_DONE;
+  if( !columnSample(c,q,&b) ) return SQLITE_DONE;
   rc = sqlite3BtreeLast(c,&res);
   if( rc ) return rc;
-  if( res || !columnDecode(c,q,&b,0,0) ) return SQLITE_DONE;
+  if( res || !columnSample(c,q,&b) ) return SQLITE_DONE;
   if( nEst>=4096 ){
     i64 last = sqlite3BtreeIntegerKey(c);
     u64 step = ((u64)last-(u64)first)/4;
@@ -762,7 +825,7 @@ static int columnProbe(BtCursor *c, ColumnQuery *q, i64 nEst){
       i64 key = (i64)((u64)first+i*step);
       rc = sqlite3BtreeTableMoveto(c,key,0,&res);
       if( rc ) return rc;
-      if( sqlite3BtreeEof(c) || !columnDecode(c,q,&b,0,0) ){
+      if( sqlite3BtreeEof(c) || !columnSample(c,q,&b) ){
         return SQLITE_DONE;
       }
     }
@@ -1280,10 +1343,7 @@ static int columnShared(
     if( nInput==1 ) b[1] = b[0];
     if( nNew ){
       ColumnBlock *first = b[missing[0]-a];
-      do{
-        if( !columnDecode(c,&load,first,nBatch,b[1]) ) goto shared_reject;
-        rc = sqlite3BtreeNext(c,0);
-      }while( rc==SQLITE_OK && first->nRow<nBatch );
+      if( !columnLoad(c,&load,first,nBatch,b[1],&rc) ) goto shared_reject;
       if( rc!=SQLITE_OK && rc!=SQLITE_DONE ) goto shared_end;
     }else if( a[0].pRead==0 ){
       rc = SQLITE_DONE;
@@ -1525,11 +1585,7 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
       b->nPair = b->nRow = 0;
       b->iMin = INT_MAX;
       b->iMax = INT_MIN;
-      do{
-        if( !columnDecode(c,&q,b,nBatch,0) ) goto unsupported;
-        b->nRow++;
-        rc = sqlite3BtreeNext(c,0);
-      }while( rc==SQLITE_OK && b->nRow<nBatch );
+      if( !columnLoad(c,&q,b,nBatch,0,&rc) ) goto unsupported;
       if( rc!=SQLITE_OK && rc!=SQLITE_DONE ) goto scan_failed;
 
       /* At most INT_MAX signed 32-bit addends cannot overflow i64. */

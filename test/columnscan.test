@@ -698,4 +698,46 @@ do_execsql_test 11.3 {
   SELECT k,sum(v) FROM buckets GROUP BY k ORDER BY k;
 } {-16 0 -2 0 -1 0 0 0 1 0 15 6 16 42}
 do_test 11.4 {lindex [colstats] 17} fallback
+# A single leaf may span many output blocks. Conversely, one block
+# may need cells from many different leaves and multiple parent pages.
+foreach pagesize {512 65536} {
+  db close
+  sqlite3 db :memory:
+  db eval "PRAGMA page_size=$pagesize"
+  do_execsql_test 12.$pagesize.1 {
+    CREATE TABLE spans(a INT,b INT,c INT);
+    WITH RECURSIVE s(i) AS (
+      VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<16387
+    ) INSERT INTO spans SELECT 0,1,CASE WHEN i%2 THEN 1 END FROM s;
+    PRAGMA column_scan=ON;
+    PRAGMA column_scan_auto_layout=ON;
+    BEGIN;
+    SELECT sum(b) FROM spans WHERE a=0;
+  } 16387
+  do_test 12.$pagesize.2 {lindex [colstats] 17} build
+  do_execsql_test 12.$pagesize.3 {
+    SELECT count(c) FROM spans WHERE b=1;
+  } 8194
+  do_test 12.$pagesize.4 {lindex [colstats] 17} partial
+  do_execsql_test 12.$pagesize.5 {
+    SELECT sum(b) FROM spans WHERE c>=0;
+  } 8194
+  do_test 12.$pagesize.6 {lindex [colstats] 17} hit
+  do_execsql_test 12.$pagesize.7 {
+    COMMIT;
+    PRAGMA column_scan_auto_layout=OFF;
+    SELECT sum(b) FROM spans WHERE a=0;
+  } 16387
+  do_test 12.$pagesize.8 {lindex [colstats] 17} stream
+  do_execsql_test 12.$pagesize.9 {
+    UPDATE spans SET b='3x' WHERE rowid=16386;
+    BEGIN;
+    SELECT sum(b) FROM spans WHERE a=0;
+  } 16389.0
+  do_test 12.$pagesize.10 {lindex [colstats] 17} fallback
+  do_execsql_test 12.$pagesize.11 {
+    COMMIT;
+    PRAGMA integrity_check;
+  } ok
+}
 finish_test

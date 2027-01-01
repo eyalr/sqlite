@@ -80,12 +80,22 @@ correction in registers. Other builds use the ordinary volatile step.
 No horizontal floating-point reduction or reordering of addends is used.
 Build without fast-math to preserve SQLite's floating-point semantics.
 
-For a rowid table leaf, the scan reads the payload length, skips the
-rowid varint and checks the local page boundary. It leaves the cursor
-cell cache alone. SQLite still advances the cursor and handles page
-transitions. The record decoder locates both fields before reading them.
-It uses SQLite's integer macros for the compact serial types and its
-regular decoder for wide integers and floating-point values.
+On a cache miss, the loader borrows the current table leaf from the
+B-tree cursor. It walks the cell pointers in key order until it reaches
+the end of the leaf or fills the output block. It then advances the
+cursor once for that run. SQLite's normal cursor code still invalidates
+cached cell information and handles page transitions. The loader neither
+allocates nor calls back into the B-tree while using the borrowed bytes.
+It retains no page pointers in the decoded cache.
+
+For each cell, the loader checks that the offset lies beyond the pointer
+array and before any reserved bytes. It reads the payload length, skips
+the rowid varint (up to nine bytes) and verifies that the complete record
+is local and fits in the usable part of the page. The decoder locates
+both requested fields before reading them. It uses SQLite's integer
+macros for compact serial types and its regular decoder for wide integers
+and floating-point values. Admission samples use the same decoder without
+advancing the cursor.
 
 Only local records with single-byte header length and single-byte serial
 types through the last required column qualify. Missing fields, overflow
@@ -390,6 +400,10 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench wide.db shared 7 sharing > wide-shared.csv
 ./modified-bench wide.db auto 7 sharing > wide-auto.csv
 ./stock-bench layout.db create-layout 1000003
+./stock-bench layout.db stock 1 loads > stock-loads.csv
+./modified-bench layout.db auto 1 loads > auto-loads.csv
+./stock-bench layout.db stock 1 refill > stock-refill.csv
+./modified-bench layout.db auto 1 refill > auto-refill.csv
 ./stock-bench layout.db stock 2 layout > stock-trace.csv
 ./modified-bench layout.db shared 2 layout > shared-trace.csv
 ./modified-bench layout.db auto 2 layout > auto-trace.csv
@@ -404,14 +418,22 @@ bits, types and group order. Timings include all calls in each row. The
 ten-scan and alternating series include initial fills. Warm cases prime
 outside the timer. The reuse series enables cross-transaction reuse before
 timing and clears it afterwards. The update workload rolls back.
-The benchmark uses a warm pager and excludes database creation, initial
-SQL preparation and durable commit latency. Pass a final argument of
+The benchmark normally uses a warm pager and excludes database creation,
+initial SQL preparation and durable commit latency. Pass a final argument of
 `short` for the original four scan cases or `extra` for the eleven
 cases comparing projection reuse, grouped and REAL workloads. Use
 `tiny` with a 31-row database to study short scans, or `budget` with a
 1,000,003-row database and a 10 MiB cap to test cache pressure. The
 default run also exercises one new projection followed by four existing
 ones. Its four initial fills occur outside the timer.
+
+Use the `loads` and `refill` subsets with the `create-layout` fixture to
+time first scans with empty decoded storage. Seven queries build columns
+within separate read transactions. An eighth streams in autocommit mode.
+The `refill` subset calls sqlite3_db_release_memory() after warmup and
+before timing each scan. This drops unpinned pager pages and leaves the
+operating system file cache alone. Check `pager_misses` for the change in
+SQLITE_DBSTATUS_CACHE_MISS and `bytes_before` for retained column data.
 
 Use the `sharing` subset only with the `create-wide` fixture. It has eight
 independent integer columns, a nullable integer, a REAL and padding.

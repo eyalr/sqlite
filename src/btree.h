@@ -339,7 +339,18 @@ i64 sqlite3BtreeOffset(BtCursor*);
 int sqlite3BtreePayload(BtCursor*, u32 offset, u32 amt, void*);
 const void *sqlite3BtreePayloadFetch(BtCursor*, u32 *pAmt);
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-const u8 *sqlite3BtreeColumnRecord(BtCursor*,u32*);
+/* Read-only view of the current rowid table leaf. Only valid until
+** the next B-tree call with the BtShared mutex held. */
+typedef struct BtColumnPage BtColumnPage;
+struct BtColumnPage {
+  const u8 *aData;          /* Start of the current leaf */
+  const u8 *aCell;          /* First unconsumed two-byte cell offset */
+  u32 iFirst;               /* End of the complete cell pointer array */
+  u32 nUsable;              /* Excludes the reserved page trailer */
+  u32 maxLocal;             /* Maximum payload without overflow */
+};
+int sqlite3BtreeColumnPage(BtCursor*,BtColumnPage*);
+int sqlite3BtreeColumnNext(BtCursor*,int);
 #endif
 u32 sqlite3BtreePayloadSize(BtCursor*);
 sqlite3_int64 sqlite3BtreeMaxRecordSize(BtCursor*);

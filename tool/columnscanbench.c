@@ -176,6 +176,20 @@ static const Work overlap[] = {
   {"warm_mixed",   "xr|xr",         SHARING, 5000, 1}
 };
 
+/* Each call pays the entire initial scan and any decoding. The
+** create-layout fixture has seven dense integers, two nullable
+** integers, a REAL and padding. The last dense integer is c. */
+static const Work loads[] = {
+  {"first_pair", "SELECT sum(y) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"single",     "SELECT sum(x) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"late_pair",  "SELECT sum(c) FROM fact WHERE b<?", BUILD, 5000, 1},
+  {"late_count", "SELECT count(*) FROM fact WHERE c<?", BUILD, 5000, 1},
+  {"nullable",   "SELECT sum(n) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"sparse",     "SELECT sum(d) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"mixed",      "SELECT sum(r) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"stream",     "SELECT sum(y) FROM fact WHERE x<?", AUTO, 5000, 1}
+};
+
 static int preparePairs(sqlite3_stmt **ap, const char *z){
   int n = 0;
   while( *z && *z!='|' ){
@@ -233,14 +247,16 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
 typedef struct Metrics Metrics;
 struct Metrics {
   int a[39];
+  int nMiss;
   char zKernel[16];
   char zDecision[16];
 };
 
 static void stats(Metrics *m){
   sqlite3_stmt *p = prepare("PRAGMA column_scan_stats");
-  int i;
+  int i, high;
   memset(m,0,sizeof(*m));
+  OK(sqlite3_db_status(db,SQLITE_DBSTATUS_CACHE_MISS,&m->nMiss,&high,0));
   if( sqlite3_step(p)==SQLITE_ROW ){
     for(i=0; i<sqlite3_column_count(p) && i<39; i++){
       if( i==6 || i==17 ){
@@ -282,7 +298,7 @@ static void report(
   for(j=28; j<31; j++) printf(",%d",cur->a[j]);
   for(j=31; j<33; j++) printf(",%d",cur->a[j]-prev->a[j]);
   for(j=33; j<39; j++) printf(",%d",cur->a[j]);
-  printf(",%d\n",step);
+  printf(",%d,%d\n",step,cur->nMiss-prev->nMiss);
 }
 
 /* Record individual scans so the cost of promotion stays visible. Each
@@ -388,7 +404,7 @@ static void traceKernels(const char *mode, int trials){
   }
 }
 
-static void measure(const Work *w, const char *mode, int trials){
+static void measure(const Work *w, const char *mode, int trials, int refill){
   sqlite3_stmt *p[8] = {0};
   sqlite3_stmt *before[8] = {0};
   Work prep = *w;
@@ -424,6 +440,8 @@ static void measure(const Work *w, const char *mode, int trials){
   for(i=1; i<=trials; i++){
     u64 hash;
     double ms;
+    /* This clears SQLite's own pager, leaving the OS file cache alone. */
+    if( refill ) OK(sqlite3_db_release_memory(db));
     if( w->kind==BUILD || w->kind==WRITE ) execSql("BEGIN");
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=ON");
     if( primed ) prime(w);
@@ -461,7 +479,7 @@ int main(int argc, char **argv){
                    " | DB "
                    "stock|off|on|adaptive|shared|auto|cost TRIALS"
                    " [short|extra|tiny|budget|scans|sharing|layout|"
-                   "groups|history|kernels]"
+                   "groups|history|kernels|loads|refill]"
                    "\n",argv[0]);
     return 1;
   }
@@ -539,7 +557,7 @@ int main(int argc, char **argv){
        "bytes_before,promotions,compact_hits,demotions,promotion_skips,"
        "compact_bytes,shared_ns,compact_ns,cost_checks,"
        "cost_rejects,sample_blocks,copy_ns,saving_ns,break_even,forecast,"
-       "prior_hits,step");
+       "prior_hits,step,pager_misses");
   if( argc==5
    && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0
     || strcmp(argv[4],"history")==0 || strcmp(argv[4],"kernels")==0)
@@ -569,9 +587,19 @@ int main(int argc, char **argv){
     OK(sqlite3_close(db));
     return 0;
   }
+  if( argc==5
+   && (strcmp(argv[4],"loads")==0 || strcmp(argv[4],"refill")==0)
+  ){
+    int refill = strcmp(argv[4],"refill")==0;
+    for(i=0; i<(int)(sizeof(loads)/sizeof(Work)); i++){
+      measure(&loads[i],mode,trials,refill);
+    }
+    OK(sqlite3_close(db));
+    return 0;
+  }
   if( argc==5 && strcmp(argv[4],"sharing")==0 ){
     for(i=0; i<(int)(sizeof(overlap)/sizeof(Work)); i++){
-      measure(&overlap[i],mode,trials);
+      measure(&overlap[i],mode,trials,0);
     }
     OK(sqlite3_close(db));
     return 0;
@@ -590,7 +618,7 @@ int main(int argc, char **argv){
     if( strcmp(z,"extra")==0
      && (i<4 || (i>13 && strcmp(workloads[i].zName,"group_by")!=0))
     ) continue;
-    measure(w,mode,trials);
+    measure(w,mode,trials,0);
   }
   OK(sqlite3_close(db));
   return 0;

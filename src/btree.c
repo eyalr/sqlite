@@ -5526,28 +5526,36 @@ const void *sqlite3BtreePayloadFetch(BtCursor *pCur, u32 *pAmt){
 }
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-/* Return a complete local table record without decoding its rowid or
-** populating the cursor's cell cache. A NULL result requests fallback. */
-const u8 *sqlite3BtreeColumnRecord(BtCursor *pCur, u32 *pn){
-  MemPage *p = pCur->pPage;
-  const u8 *z = findCell(p,pCur->ix);
-  const u8 *end = p->aDataEnd;
-  int i;
-  u32 n;
+/*
+** Return the number of cells remaining on the current table leaf.
+** Do not move the cursor or acquire an additional page reference.
+** A zero result requests ordinary execution.
+*/
+int sqlite3BtreeColumnPage(BtCursor *pCur, BtColumnPage *p){
+  MemPage *pPage = pCur->pPage;
   assert( cursorHoldsMutex(pCur) );
   assert( pCur->eState==CURSOR_VALID );
-  if( !p->intKeyLeaf || z>=end ) return 0;
-  if( *z>=128 && end-z<9 ) return 0;
-  z += getVarint32(z,n);
-  if( n>p->maxLocal || end-z<=n ) return 0;
-  end -= n;
-  for(i=0; z<end; i++){
-    if( *z++<128 || i==8 ){
-      *pn = n;
-      return z;
-    }
+  if( !pPage->intKeyLeaf || !pPage->isInit || pCur->ix>=pPage->nCell ){
+    return 0;
   }
-  return 0;
+  p->iFirst = pPage->cellOffset + 2*pPage->nCell;
+  p->nUsable = pPage->pBt->usableSize;
+  if( p->iFirst>=p->nUsable ) return 0;
+  p->aData = pPage->aData;
+  p->aCell = &pPage->aCellIdx[2*pCur->ix];
+  p->maxLocal = pPage->maxLocal;
+  return pPage->nCell - pCur->ix;
+}
+
+/* Consume n cells on one leaf. Let Next invalidate the cached cell info
+** and perform the usual end-of-page and end-of-tree processing. */
+int sqlite3BtreeColumnNext(BtCursor *pCur, int n){
+  assert( cursorHoldsMutex(pCur) );
+  assert( pCur->eState==CURSOR_VALID );
+  assert( pCur->pPage->intKeyLeaf );
+  assert( n>0 && n<=pCur->pPage->nCell-pCur->ix );
+  pCur->ix += (u16)(n-1);
+  return sqlite3BtreeNext(pCur,0);
 }
 #endif
 
