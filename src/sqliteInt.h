@@ -1756,12 +1756,7 @@ struct sqlite3 {
       int flags;                 /* Affinities and grouping mode */
       int iMod;                  /* Optional divisor of the grouping key */
       int nByte;                 /* Bytes used by this projection */
-    } a[8];                      /* Four pairs or eight single columns */
-    struct ColumnLayout {
-      struct ColumnProjection hot; /* Candidate or derived compact pair */
-      int nRepeat;                 /* Consecutive useful shared hits */
-      u32 nPromote, nHit, nRetire, nSkip;
-    } layout;
+    } a[8];                      /* Four pairs or eight mixed entries */
     u32 iVersion;                /* Pager version of this snapshot */
     int nEntry;                  /* Number of occupied slots */
     int nByte;                   /* Total bytes of retained blocks */

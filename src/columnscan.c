@@ -44,14 +44,12 @@ typedef struct ColumnBlock ColumnBlock;
 typedef struct ColumnQuery ColumnQuery;
 typedef struct ColumnGroups ColumnGroups;
 typedef struct ColumnProjection ColumnProjection;
-typedef struct ColumnLayout ColumnLayout;
 typedef struct ColumnList ColumnList;
 
 /* Keep each new list private until all inputs have been validated. */
 struct ColumnList {
   ColumnBlock *pFirst, *pLast;
   int nByte;
-  int failed;                 /* Stop allocating after a failed promotion */
 };
 typedef void (*ColumnKernel)(ColumnQuery*, const int*, const int*, int);
 typedef u32 (*ColumnMask)(ColumnQuery*, const double*);
@@ -108,8 +106,6 @@ struct ColumnQuery {
   ColumnMask xMask;
   ColumnGroups *pGroup;
   const u8 *aNull;            /* Union of the two input NULL bitmaps */
-  ColumnList *pPack;          /* Set only during a promotion */
-  int hasNull;                /* At least one input row was masked */
 #ifdef COLUMN_SCAN_TUNE
   int nTrial;                 /* Negative if calibration is disabled */
   int aTrial[2][7];           /* Paired times on the same input blocks */
@@ -133,7 +129,7 @@ static void *columnAlloc(int sz){
   return p;
 }
 
-/* Append pairs, promotions and shared inputs in B-tree order. */
+/* Append pairs and shared inputs in B-tree order. */
 static ColumnBlock *columnAppend(ColumnList *p, int sz){
   ColumnBlock *b = columnAlloc(sz);
   if( b ){
@@ -159,18 +155,8 @@ static void columnDropLast(sqlite3 *db){
   columnFree(p->pList);
 }
 
-/* One candidate per connection. It never owns the shared inputs. */
-static void columnForget(sqlite3 *db){
-  ColumnLayout *s = &db->colScan.layout;
-  db->colScan.nByte -= s->hot.nByte;
-  columnFree(s->hot.pList);
-  memset(&s->hot,0,sizeof(s->hot));
-  s->nRepeat = 0;
-}
-
 /* The pager version is checked when a new B-tree transaction opens. */
 void sqlite3ColumnScanClear(sqlite3 *db){
-  columnForget(db);
   db->colScan.pending.iRoot = 0;
   while( db->colScan.nEntry ) columnDropLast(db);
   assert( db->colScan.nByte==0 );
@@ -201,6 +187,24 @@ static ColumnProjection *columnFind(sqlite3 *db, Pgno root, ColumnQuery *q){
       *a = t;
       return a;
     }
+  }
+  return 0;
+}
+
+/*
+** In automatic mode pack the first grouping of a column. A different
+** grouping of the same key can share the raw values with later queries
+** instead of filling the cache with one pair per divisor.
+*/
+static int columnUseShared(sqlite3 *db, Pgno root, ColumnQuery *q){
+  int i;
+  if( (db->flags & SQLITE_ColumnAuto)==0 ){
+    return (db->flags & SQLITE_ColumnShare)!=0;
+  }
+  if( !q->pGroup ) return 1;
+  for(i=0; i<db->colScan.nEntry; i++){
+    ColumnProjection *p = &db->colScan.a[i];
+    if( p->pList && p->iRoot==root && p->iX==q->iX ) return 1;
   }
   return 0;
 }
@@ -1170,7 +1174,7 @@ static int columnStore(
   return 1;
 }
 
-/* Grouping, packing and REAL conversion use full-width input vectors. */
+/* Grouping and REAL conversion use full-width input vectors. */
 static void *columnVector(
   ColumnBlock *b, ColumnBlock *buf, int prefix, int direct
 ){
@@ -1184,94 +1188,6 @@ static void *columnVector(
   return v;
 }
 
-/*
-** Copy a block of already normalized inputs to a private list in pair
-** format. The compact copy is optional. Its construction may not evict
-** even one resident column. Keep the count of logical input rows separate
-** from the count of non-NULL pairs used by the reduction.
-*/
-static void columnPack(
-  sqlite3 *db, ColumnQuery *q, ColumnBlock *src, void *x, void *y
-){
-  ColumnList *p = q->pPack;
-  int half = db->colScan.nInt*sizeof(int);
-  int sz = COLUMN_HEADER + 2*half;
-  int width = (q->flags & COLUMN_REAL) ? sizeof(double) : sizeof(int);
-  int cap = half/width;
-  int i = 0;
-  if( p->failed ) return;
-  while( i<src->nRow ){
-    ColumnBlock *b = p->pLast;
-    u8 *a;
-    int start = i;
-    int j;
-    if( !b || b->nPair==cap ){
-      if( sz>COLUMN_LIMIT-db->colScan.nByte-p->nByte
-       || (b = columnAppend(p,sz))==0
-      ){
-        p->failed = 1;
-        return;
-      }
-    }
-    a = COLUMN_DATA(b);
-    j = b->nPair;
-    if( !q->aNull ){
-      int n = MIN(cap-j,src->nRow-i);
-      memcpy(a+j*width,(u8*)x+i*width,n*width);
-      memcpy(a+half+j*width,(u8*)y+i*width,n*width);
-      i += n;
-      j += n;
-    }else{
-      for(; i<src->nRow && j<cap; i++){
-        /* Overwrite the last slot when a masked lane is encountered. */
-        if( q->flags & COLUMN_REAL ){
-          ((double*)a)[j] = ((double*)x)[i];
-          ((double*)(a+half))[j] = ((double*)y)[i];
-        }else{
-          ((int*)a)[j] = ((int*)x)[i];
-          ((int*)(a+half))[j] = ((int*)y)[i];
-        }
-        j += 1 - ((q->aNull[i/8] >> (i%8)) & 1);
-      }
-    }
-    b->nPair = j;
-    b->nRow += i-start;
-    if( q->pGroup ){
-      if( b->iMin>src->iMin ) b->iMin = src->iMin;
-      if( b->iMax<src->iMax ) b->iMax = src->iMax;
-    }
-  }
-}
-
-/*
-** Only cache work that disappears on reuse: dropping NULL rows or
-** normalizing group keys. Give a short burst time to finish first.
-** Publish the private copy only after a complete successful scan.
-** A negative count suppresses retries until the inputs change.
-*/
-#define COLUMN_REPEATS 12
-static void columnRemember(sqlite3 *db, ColumnQuery *q){
-  ColumnLayout *s = &db->colScan.layout;
-  ColumnList *p = q->pPack;
-  if( p ){
-    if( p->failed ){
-      columnFree(p->pFirst);
-      s->nRepeat = -1;
-      s->nSkip++;
-      db->colScan.zDecision = "skip";
-    }else{
-      assert( p->pFirst && !s->hot.pList );
-      s->hot.pList = p->pFirst;
-      s->hot.nByte = p->nByte;
-      db->colScan.nByte += p->nByte;
-      s->nPromote++;
-      db->colScan.zDecision = "promote";
-    }
-  }else if( s->nRepeat>=0 && (q->hasNull || q->pGroup) ){
-    s->nRepeat++;
-  }
-}
-
 /* Preserve both inputs when widening, combining masks or grouping. */
 static int columnApply(
   sqlite3 *db, ColumnQuery *q, ColumnBlock *x, ColumnBlock *y,
@@ -1283,7 +1199,7 @@ static int columnApply(
   int rx = q->flags & COLUMN_REAL_X;
   int ry = q->flags & COLUMN_REAL_Y;
   int prefix = ROUND8(nBatch/8);
-  int direct = !(rx || ry || q->pGroup || q->pPack);
+  int direct = !(rx || ry || q->pGroup);
   void *vx = columnVector(x,buf[0],prefix,direct);
   void *vy = x==y ? vx : columnVector(y,buf[1],prefix,direct);
   u8 *mx = x->nPair<n ? COLUMN_DATA(x) : 0;
@@ -1327,8 +1243,6 @@ static int columnApply(
     else vx = v;
   }
   b.nRow = b.nPair = n;
-  if( q->aNull ) q->hasNull = 1;
-  if( q->pPack ) columnPack(db,q,&b,vx,vy);
   return columnRun(db,q,&b,vx,vy);
 }
 
@@ -1454,10 +1368,7 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   int empty;
   int adaptive = (db->flags & SQLITE_ColumnAdapt)!=0;
   int retain = !db->autoCommit || (db->flags & SQLITE_ColumnReuse)!=0;
-  int automatic = retain && (db->flags & SQLITE_ColumnAuto)!=0;
-  int shared = retain && (db->flags & (SQLITE_ColumnAuto|SQLITE_ColumnShare));
-  ColumnLayout *layout = &db->colScan.layout;
-  int nSlot = 1, nPinned = 0, nInput = 0, szLoad;
+  int shared, nSlot = 1, nPinned = 0, nInput = 0, szLoad;
   ColumnBlock *pReady = 0;
   ColumnInput aInput[2];
 
@@ -1494,29 +1405,18 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   db->colScan.zKernel = 0;
   db->colScan.iClass = -1;
   if( !db->colScan.nInt ) db->colScan.nInt = columnBatchSize();
-  nBatch = db->colScan.nInt;
-  sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
-  if( automatic && !columnSame(&layout->hot,pCur->pgnoRoot,&q) ){
-    if( layout->hot.pList ) layout->nRetire++;
-    columnForget(db);
-    columnKeySet(&layout->hot,pCur->pgnoRoot,&q);
-  }
-  if( automatic && layout->hot.pList ){
-    hit = &layout->hot;
-    shared = 0;
-  }else{
-    hit = retain ? columnFind(db,pCur->pgnoRoot,&q) : 0;
-  }
+  hit = retain ? columnFind(db,pCur->pgnoRoot,&q) : 0;
   if( hit && !hit->pList ){
     db->colScan.zDecision = "negative";
     sqlite3_free(q.pGroup);
     return SQLITE_OK;
   }
-  szLoad = sz;
+  shared = retain && !hit && columnUseShared(db,pCur->pgnoRoot,&q);
+  szLoad = sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
+  nBatch = db->colScan.nInt;
   if( shared || (q.flags & COLUMN_REAL) ) nBatch /= 2;
   db->colScan.nBatch = nBatch;
   if( shared ){
-    assert( !hit );
     if( q.iX==q.iY && (q.flags & COLUMN_REAL)
      && (q.flags & COLUMN_REAL)!=COLUMN_REAL
     ){
@@ -1532,7 +1432,6 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     pReady = hit->pList;
   }
   if( nSlot ){
-    if( automatic ) layout->nRepeat = 0;
     rc = sqlite3BtreeFirst(c,&empty);
     if( rc!=SQLITE_OK || empty ){
       db->colScan.zDecision = rc ? "error" : "empty";
@@ -1579,12 +1478,8 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   }
 #endif
   if( shared ){
-    if( automatic && !nSlot && layout->nRepeat==COLUMN_REPEATS ){
-      q.pPack = &list;
-    }
     rc = columnShared(db,pCur,&q,aInput,nInput,nSlot,nPinned,&nRow);
     if( rc!=SQLITE_DONE ) goto scan_failed;
-    if( automatic && !nSlot ) columnRemember(db,&q);
   }else{
     b = hit ? hit->pList : 0;
     do{
@@ -1616,8 +1511,7 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     }while( hit ? b!=0 : rc!=SQLITE_DONE );
     if( hit ){
       db->colScan.nHit++;
-      if( automatic ) layout->nHit++;
-      db->colScan.zDecision = automatic ? "compact" : "hit";
+      db->colScan.zDecision = "hit";
     }else if( retain ){
       columnSave(db,pCur->pgnoRoot,&q,list.pFirst,list.nByte);
       db->colScan.nBuild++;

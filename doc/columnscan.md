@@ -144,8 +144,7 @@ Each shared integer block uses two bytes per row if every value fits in
 block. The two operands may have different widths. REAL values always
 use eight bytes. Integer SIMD filters sign-extend narrow inputs in
 registers before comparing or summing. Portable C and SIMD tail loops
-read the same signed values. The fixed-pair layout and derived compact
-copies retain their original widths.
+read the same signed values. Pairs always use full-width vectors.
 
 A shared scan combines the two NULL masks before reduction. SIMD kernels
 mask out inactive lanes and the portable path tests the same bits. Mixed
@@ -171,42 +170,41 @@ PRAGMA column_scan_auto_layout = ON;
 PRAGMA column_scan_auto_layout;
 ```
 
-The last statement should return 1. Automatic selection starts with
-shared columns and can keep one additional compact pair per connection.
-It takes precedence over `column_scan_shared`. It works with or without
-`column_scan_adaptive`, which controls admission and SIMD calibration.
+The last statement should return 1. Automatic selection takes precedence
+over `column_scan_shared`. It works with or without adaptive planning.
 All switches default to OFF. Changing either layout switch clears the
-retained inputs, any derived pair, the repeat count and calibration.
-When automatic selection is disabled, the shared switch determines the
-layout again. Automatic selection does not enable autocommit retention.
+cache, pending admission and calibration. Autocommit still streams unless
+`column_scan_reuse` is enabled.
 
-### One rule for reusing compact data
+For scans that can retain inputs, use the following rules.
 
-Count consecutive full hits for the same projection. The key is the
-table root, ordered column numbers, numeric representations, grouping
-mode and divisor. A new predicate bound can use the same layout. Fills,
-including partial fills, do not count. A different projection releases
-the compact copy and resets the counter. The underlying shared inputs
-stay available under the normal cache policy.
+* Scalar SUM and COUNT share individual columns. Changing the predicate
+  or swapping two inputs can reuse them even when some rows contain NULL.
+* GROUP BY reuses a matching pair if available. On the first grouping of
+  an uncached key, build a pair during the scan. Store the normalized
+  keys, including any remainder operation, and each block's range.
+* If the same key is already present as a raw column or a different
+  grouping, use shared columns. Decode only the missing inputs. When
+  both are present, the query can skip the B-tree entirely. Additional
+  divisors can use the same raw values.
 
-After twelve hits on a grouped projection or one with NULL inputs,
-use the next hit to save a compact copy. Starting with empty columns,
-this is query 14. A dense scalar pair stays shared. The compact copy
-drops masked rows or retains normalized grouping keys and ranges. It
-preserves input order and the logical row count. The decision uses only
-this streak. There are no past-run forecasts or layout timing trials.
+All entries use the same eviction and snapshot rules. A pair takes one
+slot and is keyed by table root, ordered physical columns, affinities,
+grouping mode and divisor. It stores the original aggregate values
+separately from the keys. It cannot supply a raw column to a new scalar
+query. Each query computes its own result. Repetition alone never
+triggers a layout conversion.
 
-The copy is built from the resident inputs during the query. It cannot
-evict a shared column. Each new block is checked against the same byte
-limit as the retained columns. Publish the list only after the scan
-succeeds. If a block allocation fails or the copy exceeds the limit,
-discard the private blocks, complete the shared scan and suppress another
-attempt for this streak. Interrupts propagate without publishing a
-partial result.
-
-A run ending immediately after the conversion pays for a copy it never
-uses. Fixed shared storage avoids this cost. Fixed pairs can still be
-useful for a small known set of recurring projections.
+The order of queries matters. For example, with empty storage,
+`SELECT sum(y) FROM t WHERE x<10` followed by
+`SELECT x%8,sum(y) FROM t GROUP BY 1` can use a single scan. In the
+reverse order, the scalar query must read the table again. The pair and
+the two shared inputs can then coexist. The pair also needs more space
+than a single narrow column for a grouped COUNT. If many different
+grouping expressions use the same raw columns, disabling automatic
+selection and enabling `column_scan_shared` can save a scan. For repeated
+filters with many NULLs, fixed pairs can save work by dropping masked
+rows during loading.
 
 For compatibility, `PRAGMA column_scan_cost_aware` accepts and returns
 the legacy setting. It has no effect from V7 onward. The separate
@@ -289,7 +287,8 @@ page, physical columns, affinities and grouping transformation. Different
 bounds and comparisons can reuse the same arrays. The least recently used
 entry is evicted when slots or bytes run out. Shared mode allows eight
 single-column entries, the same maximum number of distinct inputs as
-four disjoint pairs. Negative entries each take a slot in either layout.
+four disjoint pairs. Automatic mode allows eight entries in total,
+including both columns and pairs. Each negative entry takes one slot.
 A column used in both roles takes just one slot in shared mode.
 
 The shared limit for these projections on one connection is 64 MiB in
@@ -369,29 +368,23 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | column_builds | Individual shared columns admitted |
 | column_reuses | Resident columns used by successful shared scans |
 | partial_hits | Shared scans that read one resident and one missing input |
-| promotions | Compact copies completed from shared inputs |
-| compact_hits | Scans served by a derived pair |
-| demotions | Derived copies dropped by the layout policy |
-| promotion_skips | Copies abandoned due to the byte cap or allocation failure |
-| compact_bytes | Portion of bytes used by the current compact copy |
-| shared_ns through prior_hits | Ten legacy fields, always zero |
+| promotions through compact_bytes | Five retired conversion counters, always zero |
+| shared_ns through prior_hits | Ten retired timing and forecast fields, always zero |
 
-All 39 fields retain their original order. The final ten are shared_ns,
-compact_ns, cost_checks, cost_rejects, sample_blocks, copy_ns, saving_ns,
-break_even, forecast and prior_hits.
+All 39 fields retain their original order. The final fifteen are
+promotions, compact_hits, demotions, promotion_skips, compact_bytes,
+shared_ns, compact_ns, cost_checks, cost_rejects, sample_blocks, copy_ns,
+saving_ns, break_even, forecast and prior_hits.
 
 A shared input used in both roles is counted once per query.
-A partial fill increments builds,
-column_builds, column_reuses and partial_hits. A deferred scan that uses
-the pair path does not count as a partial hit. A promotion counts as a
-shared hit. A compact hit increments hits and compact_hits. It does
-not increment column_reuses. The derived copy occupies no column slot.
-A change of projection increments demotions if it releases a compact
-copy. Normal cache invalidations do not count as demotions.
+A partial fill increments builds, column_builds, column_reuses and
+partial_hits. A deferred scan that uses the pair path does not count
+as a partial hit. A pair increments builds or hits without changing
+the shared column counters.
 
 Possible decisions include `size`, `rejected`, `negative`, `budget`,
-`deferred`, `stream`, `build`, `partial`, `hit`, `promote`, `compact`,
-`skip`, `fallback`, `empty` and `error`. An ineligible query leaves the
+`deferred`, `stream`, `build`, `partial`, `hit`, `fallback`, `empty` and
+`error`. An ineligible query leaves the
 previous decision in place. A probe rejection is separate from a fallback
 after packing has started.
 
@@ -471,7 +464,7 @@ The `create-layout` fixture also makes d NULL in 80% of rows. Use the
 `layout` subset to trace fixed and changing input sequences or `groups`
 for repeated grouped sums. Each row includes a one-based step number
 within the transaction. The trace records per-query times, including the
-fill and conversion. Counter snapshots occur outside the timer. The
+initial fill. Counter snapshots occur outside the timer. The
 `auto` setting enables automatic layout selection and adaptive planning.
 The `cost` setting is for benchmarking the older V6 build. From V7 onward it
 has the same effect as `auto`. The `history` subset alternates
@@ -481,9 +474,8 @@ It also varies predicate selectivity on the nullable column.
 The `kernels` subset uses the same fixture. It runs 32 calls per
 transaction for each of eight numeric cases and fourteen grouped SUM
 and COUNT cases. The latter use a remainder modulo 1, 2, 4, 8, 9, 16 or
-32. Every case starts with empty decoded storage. A promotion, if
-applicable, occurs on query 14. Use steps 17 through 32 to measure
-steady reuse separately from setup.
+32. Every case starts with empty decoded storage. Use steps 17 through
+32 to measure steady reuse separately from setup.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use

@@ -1182,7 +1182,6 @@ void sqlite3Pragma(
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
     int i = db->colScan.iClass;
-    struct ColumnLayout *s = &db->colScan.layout;
     pParse->nMem = 39;
     sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiiiiiiiiii" "iiiiiiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
@@ -1198,10 +1197,8 @@ void sqlite3Pragma(
         i<0 ? 0 : db->colScan.aTime[i][1],
         (int)db->colScan.nColumn, (int)db->colScan.nReuse,
         (int)db->colScan.nPartial,
-        (int)s->nPromote, (int)s->nHit, (int)s->nRetire, (int)s->nSkip,
-        s->hot.nByte,
-        /* Keep the retired timing and forecast fields in their old slots. */
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        /* Preserve the retired layout, timing and forecast fields. */
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     break;
   }
 #endif

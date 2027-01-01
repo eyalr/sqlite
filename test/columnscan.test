@@ -572,8 +572,7 @@ do_test 7.30 {
 do_execsql_test 7.31 {SELECT count(b) FROM t WHERE h=8} 21848
 do_test 7.32 {lindex [colstats] 17} hit
 
-# Reuse the original shared inputs through twelve complete hits. The next
-# use of a nullable pair can drop rows without scanning the table again.
+# Repeated use of nullable inputs must not allocate a second copy.
 do_execsql_test 8.0 {
   PRAGMA column_scan_shared=OFF;
   PRAGMA column_scan_auto_layout=ON;
@@ -590,9 +589,8 @@ do_test 8.1 {
 do_execsql_test 8.2 {SELECT count(b) FROM t WHERE c=3} 21848
 do_test 8.3 {
   set st [colstats]
-  list [lindex $st 17] [lrange $st 24 27] \
-       [expr {[lindex $st 28]>0 && [lindex $st 4]==$base+[lindex $st 28]}]
-} {promote {1 0 0 0} 1}
+  list [lindex $st 17] [lindex $st 7] [expr {[lindex $st 4]==$base}]
+} {hit 2 1}
 do_execsql_test 8.4 {
   PRAGMA column_scan_cost_aware=ON;
   PRAGMA column_scan_cost_aware;
@@ -601,33 +599,80 @@ do_execsql_test 8.4 {
 } {1 {} 43696}
 do_test 8.5 {
   set st [colstats]
-  list [llength $st] [lindex $st 17] [lindex $st 25] [lrange $st 29 end]
-} {39 compact 2 {0 0 0 0 0 0 0 0 0 0}}
+  list [llength $st] [lindex $st 17] [lrange $st 24 end]
+} {39 hit {0 0 0 0 0 0 0 0 0 0 0 0 0 0 0}}
 
-# A different projection releases only the copy, even on a full hit.
+# Reversing the inputs reuses both columns.
 do_execsql_test 8.6 {SELECT sum(c) FROM t WHERE b=2} 65544
 do_test 8.7 {
   set st [colstats]
   list [lindex $st 17] [lrange $st 24 28] [expr {[lindex $st 4]==$base}]
-} {hit {1 2 1 0 0} 1}
+} {hit {0 0 0 0 0} 1}
 do_test 8.8 {
   for {set i 0} {$i<50} {incr i} {
     if {[db one {SELECT sum(d) FROM t WHERE c=3}]!=131084} {error sum}
   }
-  lrange [colstats] 24 28
-} {1 2 1 0 0}
-do_test 8.9 {
-  db eval {PRAGMA shrink_memory}
-  for {set i 0} {$i<15} {incr i} {
+  set base [lindex [colstats] 4]
+  lindex [colstats] 7
+} 3
+
+# Both inputs are present. Group without reading the table or adding
+# a projection, even if the modulus changes.
+do_execsql_test 8.9 {
+  SELECT d%3,sum(c) FROM t GROUP BY 1;
+  SELECT d%4,sum(c) FROM t GROUP BY 1;
+} {1 98313 0 98313}
+do_test 8.10 {
+  set st [colstats]
+  list [lindex $st 17] [lindex $st 7] [expr {[lindex $st 4]==$base}]
+} {hit 3 1}
+
+# With a new grouping key, cache the normalized pair on the first scan.
+# A scalar query can still use the original column. Check both keys
+# when the shared inputs and the normalized pair coexist.
+do_test 8.11 {
+  db eval {PRAGMA shrink_memory; SELECT sum(c) FROM t}
+  set n [lindex [colstats] 21]
+  set v [db eval {SELECT d%3,sum(c) FROM t GROUP BY 1}]
+  set st [colstats]
+  list $v [lindex $st 17] [lindex $st 7] [expr {[lindex $st 21]-$n}]
+} {{1 98313} build 2 0}
+do_test 8.12 {
+  for {set i 0} {$i<18} {incr i} {
     set v [db eval {SELECT d%3,sum(c) FROM t GROUP BY 1}]
+    if {$v ne {1 98313}} {error group}
   }
-  list $v [lindex [colstats] 17]
-} {{1 98313} compact}
-do_execsql_test 8.10 {
-  SELECT sum(d) FROM t WHERE c=3;
-  PRAGMA column_scan_auto_layout=OFF;
-} 131084
-do_test 8.11 {lindex [colstats] 4} 0
+  list [lindex [colstats] 17] [lindex [colstats] 7]
+} {hit 2}
+do_execsql_test 8.13 {SELECT sum(d) FROM t WHERE c=3} 131084
+do_test 8.14 {lindex [colstats] 17} partial
+do_execsql_test 8.15 {
+  SELECT d%3,sum(c) FROM t GROUP BY 1;
+  SELECT d%4,sum(c) FROM t GROUP BY 1;
+} {1 98313 0 98313}
+do_test 8.16 {list [lindex [colstats] 17] [lindex [colstats] 7]} {hit 3}
+do_execsql_test 8.17 {
+  PRAGMA shrink_memory;
+  SELECT d%3,count(*) FROM t GROUP BY 1;
+  SELECT d%3,sum(d) FROM t GROUP BY 1;
+} {1 32771 1 131084}
+do_test 8.18 {list [lindex [colstats] 17] [lindex [colstats] 7]} {hit 1}
+
+# A second grouping of d builds shared columns. All other divisors
+# can then reuse them. The original COUNT pair is still available.
+do_test 8.19 {
+  set n [lindex [colstats] 0]
+  for {set i 1} {$i<=16} {incr i} {
+    set v [db eval "SELECT d%$i,sum(c) FROM t GROUP BY 1"]
+    if {$v ne [list [expr {4%$i}] 98313]} {error group}
+  }
+  set st [colstats]
+  list [lindex $st 7] [expr {[lindex $st 0]-$n}] [lindex $st 17]
+} {3 1 hit}
+do_execsql_test 8.20 {SELECT d%3,count(*) FROM t GROUP BY 1} {1 32771}
+do_test 8.21 {lindex [colstats] 17} hit
+do_execsql_test 8.22 {PRAGMA column_scan_auto_layout=OFF}
+do_test 8.23 {lindex [colstats] 4} 0
 
 # Exercise variable-length payload sizes and one- through nine-byte
 # rowids. Each input width, role and sign must survive decoding.
@@ -654,7 +699,7 @@ do_execsql_test 9.2 {
 } {-109}
 do_test 9.3 {lindex [colstats] 17} fallback
 # Bits 0 and 31, two overlapping NULL masks, an incomplete last word
-# and order-sensitive compensation. Check the ordinary and compact paths.
+# and order-sensitive compensation. Check repeated shared scans.
 do_execsql_test 10.0 {
   CREATE TABLE lanes(i INT, x REAL, y REAL);
   WITH RECURSIVE c(i) AS (
@@ -674,7 +719,7 @@ do_test 10.1 {
     if {[db one $sql]!=$ref} {error "wrong compensated sum"}
   }
   lindex [colstats] 17
-} compact
+} hit
 do_execsql_test 10.2 {
   SELECT count(y) FROM lanes WHERE 31<=x;
   SELECT count(y) FROM lanes WHERE x<=0;
