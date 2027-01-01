@@ -554,6 +554,32 @@ main write rollback or a failed second commit phase clears the cache.
 Disabling column scans or reuse, `PRAGMA shrink_memory` and
 `sqlite3_db_release_memory()` also discard all entries.
 
+### Write cursor locality
+
+With `column_scan=ON`, a write cursor seeking an integer rowid can
+reuse the position learned by an earlier seek on the same table leaf.
+This works with or without `column_scan_reuse`. No extra SQL setting
+is required. The existing same-key, adjacent-key and right-biased
+searches keep their usual behavior.
+
+A successful search records the low 32 bits of the rowid minus the
+cell index in the in-memory page header. Dense rowids often have the
+same difference throughout a leaf. For example, if rowid 500 was at
+slot 10, rowid 503 might be at slot 13. SQLite bounds-checks that slot
+and compares the full signed rowid. If a live cursor finds an exact
+match on its current leaf, it keeps its path. Otherwise SQLite descends
+from the root as usual. The hint on the destination leaf can choose
+the first probe of the binary search. A gap, page edit, rollback or
+collision in the low bits can make a prediction miss.
+
+The hint holds no pointers. It never keeps a page pinned, opens a new
+cursor or queues a write. A reset still closes the statement's cursors.
+Separate executions can benefit while the page stays in the pager
+cache. The hint does not change SQL execution order, trigger order,
+journal or WAL processing, or the on-disk page format. It does not
+apply to index keys or WITHOUT ROWID tables. Scattered writes that
+keep evicting their target pages may see little benefit.
+
 ## Hardware and counters
 
 On Linux, the two ungrouped input arrays together target half the reported L1 data

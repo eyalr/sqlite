@@ -1594,4 +1594,87 @@ do_test 25.5 {
   }
   list $n [lindex [colstats] 7]
 } {2 0}
+
+# A write cursor may use the last rowid/slot relationship on a table
+# leaf. Exercise wrapped hints, stale slots and non-consecutive seeks.
+do_test 26.1 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA page_size=512;
+    PRAGMA column_scan=ON;
+    CREATE TABLE w(k INTEGER PRIMARY KEY,v,pad);
+    WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM r WHERE x<1024)
+      INSERT INTO w SELECT x,1000,zeroblob(12) FROM r;
+    UPDATE w SET v=v+1 WHERE k IN (1,4,7,12,19,25,28,31,34,1017,1021);
+    UPDATE w SET v=v+2 WHERE k=31;
+    SELECT count(*),sum(v-1000),max(v) FROM w;
+    PRAGMA integrity_check;
+  }
+} {1024 13 1003 ok}
+
+do_test 26.2 {
+  db eval {
+    BEGIN;
+    UPDATE w SET v=9 WHERE k=12;
+    SAVEPOINT s;
+    DELETE FROM w WHERE k IN (1,2,4,10);
+    UPDATE w SET v=8,pad=zeroblob(2000) WHERE k IN (3,7,12,15);
+    UPDATE w SET v=0 WHERE k=11;
+    ROLLBACK TO s;
+    UPDATE w SET v=v+100 WHERE k IN (1,3,7,12,15);
+    RELEASE s;
+    COMMIT;
+    SELECT k,v,length(pad) FROM w WHERE k IN (1,3,7,11,12,15) ORDER BY k;
+    PRAGMA integrity_check;
+  }
+} {1 1101 12 3 1100 12 7 1101 12 11 1000 12 12 109 12 15 1100 12 ok}
+
+# All of these keys fit on one page. A low-word match alone must
+# never be enough, including for missing rows or a failed search.
+do_test 26.3 {
+  db eval {
+    CREATE TABLE edge(k INTEGER PRIMARY KEY,v);
+    INSERT INTO edge VALUES
+      (-9223372036854775808,1),(-4294967296,2),(-1,3),(0,4),(1,5),
+      (4294967295,6),(4294967296,7),(9223372036854775807,8);
+    UPDATE edge SET v=v+10 WHERE k=0;
+    UPDATE edge SET v=v+10 WHERE k=4294967296;
+    UPDATE edge SET v=0 WHERE k IN (-4294967297,4294967297,8589934592);
+    UPDATE edge SET v=v+20 WHERE k IN
+      (-9223372036854775808,-4294967296,-1,1,4294967295,9223372036854775807);
+    SELECT v FROM edge ORDER BY k;
+    PRAGMA integrity_check;
+  }
+} {21 22 23 14 25 26 17 28 ok}
+
+ifcapable trigger {
+  do_test 26.4 {
+    db eval {
+      CREATE TABLE audit(k,oldv,newv);
+      CREATE TRIGGER record AFTER UPDATE ON w BEGIN
+        INSERT INTO audit VALUES(new.k,old.v,new.v);
+      END;
+      BEGIN;
+    }
+    foreach id {7 3 7 1 1023 4 1} {
+      db eval {UPDATE w SET v=v+1 WHERE k=$id}
+    }
+    db eval {
+      COMMIT;
+      SELECT k,oldv,newv FROM audit ORDER BY rowid;
+    }
+  } {7 1101 1102 3 1100 1101 7 1102 1103 1 1101 1102 1023 1000 1001 4 1001 1002 1 1102 1103}
+}
+
+do_test 26.5 {
+  db eval {
+    CREATE TABLE big(k INTEGER PRIMARY KEY,v,pad);
+    WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM r WHERE x<80)
+      INSERT INTO big SELECT x,1000,zeroblob(1024+x) FROM r;
+    UPDATE big SET v=v+length(pad) WHERE k IN (1,3,5,7,11,19,23,29,41,43);
+    SELECT count(*) FROM big WHERE v=2024+k AND length(pad)=1024+k;
+    PRAGMA integrity_check;
+  }
+} {10 ok}
 finish_test

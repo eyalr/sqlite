@@ -290,6 +290,9 @@ struct MemPage {
   u16 maskPage;        /* Mask for page offset */
   u16 aiOvfl[4];       /* Insert the i-th overflow cell before the aiOvfl-th
                        ** non-overflow cell */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  u32 iRowidBase;      /* Low 32 bits of rowid minus cell index, a hint */
+#endif
   u8 *apOvfl[4];       /* Pointers to the body of overflow cells */
   BtShared *pBt;       /* Pointer to BtShared that this page is part of */
   u8 *aData;           /* Pointer to disk image of the page data */

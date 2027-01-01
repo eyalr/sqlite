@@ -2064,6 +2064,9 @@ static int decodeFlags(MemPage *pPage, int flagByte){
     pPage->leaf = 1;
     if( flagByte==(PTF_LEAFDATA | PTF_INTKEY | PTF_LEAF) ){
       pPage->intKeyLeaf = 1;
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+      pPage->iRowidBase = 0;
+#endif
       pPage->xCellSize = cellSizePtrTableLeaf;
       pPage->xParseCell = btreeParseCellPtr;
       pPage->intKey = 1;
@@ -5946,6 +5949,10 @@ int sqlite3BtreeTableMoveto(
   int *pRes                /* Write search results here */
 ){
   int rc;
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  int useHint = (pCur->curFlags & BTCF_WriteFlag)!=0 && !biasRight
+             && (pCur->pBtree->db->flags & SQLITE_ColumnScan)!=0;
+#endif
 
   assert( cursorOwnsBtShared(pCur) );
   assert( sqlite3_mutex_held(pCur->pBtree->db->mutex) );
@@ -5985,6 +5992,24 @@ int sqlite3BtreeTableMoveto(
     }
   }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  /* Try a nearby row on the current leaf before releasing the path.
+  ** A miss falls through to moveToRoot(), which resets the cell cache. */
+  if( useHint && pCur->eState==CURSOR_VALID && pCur->pPage->intKeyLeaf ){
+    u32 i = (u32)intKey - pCur->pPage->iRowidBase;
+    if( i<pCur->pPage->nCell ){
+      pCur->curFlags &= ~(BTCF_AtLast|BTCF_ValidOvfl);
+      pCur->ix = (u16)i;
+      pCur->info.nSize = 0;
+      getCellInfo(pCur);
+      if( pCur->info.nKey==intKey ){
+        *pRes = 0;
+        return SQLITE_OK;
+      }
+    }
+  }
+#endif
+
 #ifdef SQLITE_DEBUG
   pCur->pBtree->nSeek++;   /* Performance measurement during testing */
 #endif
@@ -6023,6 +6048,15 @@ int sqlite3BtreeTableMoveto(
     upr = pPage->nCell-1;
     assert( biasRight==0 || biasRight==1 );
     idx = upr>>(1-biasRight); /* idx = biasRight ? upr : (lwr+upr)/2; */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+    /* On dense leaves a previous cursor's rowid minus its slot predicts
+    ** the slot for this rowid. A stale hint only changes the first probe
+    ** of the binary search. Unsigned subtraction permits wraparound. */
+    if( useHint && pPage->intKeyLeaf ){
+      u32 i = (u32)intKey - pPage->iRowidBase;
+      if( i<pPage->nCell ) idx = i;
+    }
+#endif
     for(;;){
       i64 nCellKey;
       pCell = findCellPastPtr(pPage, idx);
@@ -6047,6 +6081,9 @@ int sqlite3BtreeTableMoveto(
           lwr = idx;
           goto moveto_table_next_layer;
         }else{
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+          if( useHint ) pPage->iRowidBase = (u32)intKey - idx;
+#endif
           pCur->curFlags |= BTCF_ValidNKey;
           pCur->info.nKey = nCellKey;
           pCur->info.nSize = 0;
