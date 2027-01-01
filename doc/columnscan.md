@@ -9,12 +9,14 @@ the query plan, and reads ordinary B-tree records.
 ```sql
 SELECT sqlite_compileoption_used('ENABLE_COLUMN_SCAN');
 PRAGMA column_scan = ON;
+PRAGMA column_scan_shared = ON;        -- optional, defaults to OFF
 PRAGMA column_scan_adaptive = ON;      -- optional, defaults to OFF
 PRAGMA column_scan;                    -- expect one row containing 1
 BEGIN;
 SELECT sum(y) FROM t WHERE x < 100;
 SELECT sum(y) FROM t WHERE x < 200;
 SELECT sum(r) FROM t WHERE x < 200;    -- r has REAL affinity
+SELECT sum(r) FROM t WHERE y < 200;    -- can reuse y and r
 SELECT x%16, sum(y) FROM t GROUP BY 1 ORDER BY 1;
 PRAGMA column_scan_stats;
 COMMIT;
@@ -71,6 +73,53 @@ records. A failed projection can occupy a cache slot with no blocks to
 avoid repeating a late fallback. No partial result is published. Errors
 from B-tree operations and interrupts propagate.
 
+## Sharing a column across queries
+
+Use `PRAGMA column_scan_shared=ON` with `column_scan=ON` to retain
+individual columns. The setting is independent of adaptive planning
+and cross-transaction reuse. Changing the layout discards all entries,
+the pending admission and the per-class calibration times. Sharing is
+private to one connection and one validated snapshot. It does not enable
+SQLite shared-cache mode. No arrays are written to the file.
+
+For example, run these three queries within one read transaction.
+Assume the data qualifies and all three columns fit.
+
+```sql
+BEGIN;
+SELECT sum(y) FROM t WHERE x < 10;
+SELECT sum(z) FROM t WHERE x < 20;
+SELECT sum(z) FROM t WHERE y > 30;
+PRAGMA column_scan_stats;
+COMMIT;
+```
+
+The first query builds two vectors in one table scan. The second reuses
+x and decodes z during one forward pass. It still reads every record and
+walks the header through z. The third query reads the cached y and z
+vectors directly, even though no earlier query used that pair. Reversing
+the roles of a column, changing the comparison or using a column twice
+also works. Only the inputs are cached. Each query evaluates the predicate
+and aggregate again.
+
+Each vector is keyed by table root, physical column number and numeric
+representation. Every block covers the same number of input rows, except
+for the final block. Integers take four bytes, REALs eight. Keeping a bit
+for every NULL preserves row positions even when the other input changes.
+A shared scan combines the two NULL masks before reduction. SIMD kernels
+mask out inactive lanes and the portable path tests the same bits. Mixed
+integer and REAL projections widen one input in reusable scratch space.
+Grouped scans compute the range and any remainders from the raw vector
+without modifying it. That extra work can make repeated grouping slower
+than the pair layout. Any NULL group input still requires the sorter.
+
+Lookups promote resident inputs to the front of the LRU. While loading
+a missing input, the engine reserves the resident input's bytes and slot.
+New columns stay private until the complete scan has succeeded. Interrupts,
+unsupported values, allocation failures and size limits cannot publish a
+partial column. An unsupported projection can be remembered separately
+without marking its individual inputs unusable for other projections.
+
 ## Adaptive planning
 
 `PRAGMA column_scan_adaptive=ON` is optional and defaults to OFF. It
@@ -96,8 +145,10 @@ the estimate and sampling steps entirely.
    qualifies, so the decoder still checks every row. A late unsampled
    exception can still require the ordinary scan as well.
 3. Estimate the number of blocks using the packed width and batch size.
-   If one projection alone exceeds the byte budget, stream it from the
-   start. If a new projection would evict an existing one, stream on the
+   With shared storage, reserve existing input bytes and estimate only
+   the additional columns and slots. If the complete set of inputs for
+   one query exceeds the byte budget, stream it from the start. If a
+   new projection would evict an existing one, stream on the
    first request and permit admission on a repeat. The connection keeps
    a single pending key. Hits do not replace it. A different deferred
    request replaces it, and an ordinary admission or cache invalidation
@@ -114,10 +165,12 @@ On Linux x86-64 builds with both SIMD kernels, a monotonic clock and
 runtime AVX2 and AVX-512F support, keep separate measurements for SUM
 and COUNT on integer, REAL and grouped inputs. For the first sufficiently
 large scan in each class, compare both implementations on the same seven
-full blocks that have at least half their pairs present. Require at least
-eight estimated blocks on a miss or eight retained blocks on a hit before
-trying. The order of the timed calls alternates. One call uses a private
-copy of the aggregate state. Both results must agree before continuing.
+full blocks. For compacted pairs require at least half the input rows
+to survive compaction. Shared vectors process all lanes with NULL masks.
+Require at least eight estimated blocks on a miss or eight retained blocks
+on a hit before trying. The order of the timed calls alternates. One
+call uses a private copy of the aggregate state. Both results must agree
+before continuing.
 
 The AVX2 median must be at least 5% lower to displace AVX-512F. The
 selected kernel processes remaining blocks and future scans in that class.
@@ -138,14 +191,20 @@ In the default mode, autocommit uses one scratch block. An explicit
 read transaction can retain up to four projections, keyed by table root
 page, physical columns, affinities and grouping transformation. Different
 bounds and comparisons can reuse the same arrays. The least recently used
-entry is evicted when slots or bytes run out.
+entry is evicted when slots or bytes run out. Shared mode allows eight
+single-column entries, the same maximum number of distinct inputs as
+four disjoint pairs. Negative entries each take a slot in either layout.
+A column used in both roles takes just one slot in shared mode.
 
 The shared limit for these projections on one connection is 64 MiB in
 addition to the pager cache. Override it with `SQLITE_COLUMN_SCAN_LIMIT`
 in bytes (0 to 2147483647). It counts requested block bytes, excluding
 allocator overhead, cursor results and scratch space. An oversized scan
-can evict other entries while building, then finishes in a scratch block
-without retaining a partial result. A zero limit always streams. An
+can evict other entries while building. It then finishes in scratch
+space without retaining a partial result. A shared fill can reuse one
+block per missing input and an optional conversion or mask buffer.
+Autocommit without reuse and adaptive plans to stream use the pair
+layout directly. A zero limit always streams. An
 optional allocation failure abandons the fast path.
 
 By default, COMMIT and ROLLBACK end reuse. The separate, connection-local
@@ -166,7 +225,9 @@ does not restore them.
 
 On Linux, both input arrays together target half the reported L1 data
 cache. Without a usable hint the defaults are 2048 integer pairs or
-1024 double pairs. An integer paired with a REAL is exact in a double.
+1024 double pairs. Shared storage uses the double batch size for all
+vectors to keep block boundaries identical, so two integer inputs use
+about a quarter of L1. An integer paired with a REAL is exact in a double.
 GCC and Clang x86-64 builds select AVX-512F, AVX2 or portable C at runtime.
 Other targets use portable C. Define `SQLITE_COLUMN_SCAN_SCALAR` to omit
 both explicit SIMD kernels or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit just
@@ -176,8 +237,8 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 
 | Column | Meaning |
 | --- | --- |
-| builds | Complete projections retained |
-| hits | Queries that reused retained blocks |
+| builds | Scans that admitted one or more new inputs |
+| hits | Queries that found all their inputs in retained blocks |
 | streams | Scans completed without retaining blocks |
 | fallbacks | Speculative attempts abandoned for ordinary execution |
 | bytes | Currently retained block bytes |
@@ -197,11 +258,17 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | estimated_rows | Last estimate, capped at INT_MAX, or 0 without an estimate |
 | avx2_ns | Median block time for the last class, or 0 if unavailable |
 | avx512_ns | Corresponding AVX-512F time in nanoseconds |
+| column_builds | Individual shared columns admitted |
+| column_reuses | Resident columns used by successful shared scans |
+| partial_hits | Shared scans that read one resident and one missing input |
 
-The first eleven fields retain their original order. The decision is
+The first 21 fields retain their original order. A shared input used in
+both roles is counted once per query. A partial fill increments builds,
+column_builds, column_reuses and partial_hits. A deferred scan that uses
+the pair path does not count as a partial hit. The decision is
 `size`, `rejected`, `negative`, `budget`, `deferred`, `stream`, `build`,
-`hit`, `fallback`, `empty` or `error`. A query that never matches a scan
-leaves the previous decision in place. A probe rejection is separate
+`partial`, `hit`, `fallback`, `empty` or `error`. A query that never matches
+a scan leaves the previous decision in place. A probe rejection is separate
 from a fallback after packing has started.
 
 FULLSCAN_STEP counts logical steps. VM_STEP counts executed opcodes.
@@ -226,6 +293,11 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench sample.db off 7 > off.csv
 ./modified-bench sample.db on 7 > on.csv
 ./modified-bench sample.db adaptive 7 > adaptive.csv
+./modified-bench sample.db shared 7 > shared.csv
+./stock-bench wide.db create-wide 1000003
+./stock-bench wide.db stock 7 sharing > wide-stock.csv
+./modified-bench wide.db adaptive 7 sharing > wide-pairs.csv
+./modified-bench wide.db shared 7 sharing > wide-shared.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -242,6 +314,14 @@ cases comparing projection reuse, grouped and REAL workloads. Use
 1,000,003-row database and a 10 MiB cap to test cache pressure. The
 default run also exercises one new projection followed by four existing
 ones. Its four initial fills occur outside the timer.
+
+Use the `sharing` subset only with the `create-wide` fixture. It has eight
+independent integer columns, a nullable integer, a REAL and padding.
+The driver defines each workload as pairs of filter and SUM columns.
+The bar separates untimed priming queries from timed queries. All queries
+in one trial use the same read transaction. Retained bytes are captured
+before COMMIT. Each trial clears the retained inputs. The `shared` driver
+setting turns on both adaptive planning and shared storage.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use

@@ -53,9 +53,26 @@ static unsigned int randomValue(void){
 
 /* Use identical distributions for the indexed and unindexed keys.
 ** Only the final row of mixed has a non-integer storage class. */
-static void populate(void){
+static void populate(int wide){
   int i;
   sqlite3_stmt *p;
+  if( wide ){
+    execSql("BEGIN; CREATE TABLE fact(x INT,y INT,z INT,w INT,a INT,"
+            "b INT,c INT,d INT,n INT,r REAL,pad)");
+    p = prepare("INSERT INTO fact VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,"
+                "?2/7.0,zeroblob(40))");
+    for(i=0; i<nRow; i++){
+      int j;
+      for(j=1; j<=8; j++) OK(sqlite3_bind_int(p,j,(int)randomValue()));
+      if( i%5 ) OK(sqlite3_bind_int(p,9,(int)randomValue()));
+      else OK(sqlite3_bind_null(p,9));
+      check(sqlite3_step(p)==SQLITE_DONE,"insert wide");
+      OK(sqlite3_reset(p));
+    }
+    OK(sqlite3_finalize(p));
+    execSql("COMMIT");
+    return;
+  }
   execSql("BEGIN; CREATE TABLE fact(x INT,y INT,z INT,n INT,mixed,r REAL,pad);"
           "CREATE TABLE dim(id INTEGER PRIMARY KEY,weight INT);"
           "WITH RECURSIVE c(i) AS (VALUES(0) UNION ALL SELECT i+1"
@@ -87,6 +104,7 @@ static void populate(void){
 #define ALTWARM 7
 #define PRESSURE 8
 #define BUDGET 9
+#define SHARING 10
 #define QSUM "SELECT sum(y) FROM fact WHERE x<?"
 typedef struct Work Work;
 struct Work {
@@ -135,6 +153,41 @@ static const Work workloads[] = {
   {"small_warm", QSUM, WARM, 5000, 2000}
 };
 
+/*
+** For the wide fixture, each two letters specify a filter and a SUM
+** column. Statements before the bar prime the cache outside the timer.
+** Each trial starts its own transaction with an empty column cache.
+*/
+static const Work overlap[] = {
+  {"single",       "|xx",           SHARING, 5000, 1},
+  {"cold_pair",    "|xy",           SHARING, 5000, 1},
+  {"warm_pair",    "xy|xy",         SHARING, 5000, 1},
+  {"partial",      "xy|xz",         SHARING, 5000, 1},
+  {"overlap",      "|xyxzxw",       SHARING, 5000, 3},
+  {"disjoint",     "|xyzwabcd",     SHARING, 5000, 4},
+  {"reverse",      "xy|yx",         SHARING, 5000, 1},
+  {"unseen",       "xyxw|yw",       SHARING, 5000, 1},
+  {"six_cold",     "|xyxzxwyzywzw", SHARING, 5000, 6},
+  {"six_primed",   "xyxzxw|xyxzxwyzywzw", SHARING, 5000, 6},
+  {"null_unseen",  "xnxy|ny",       SHARING, 5000, 1},
+  {"real_unseen",  "xrxy|yr",       SHARING, 5000, 1},
+  {"warm_null",    "xn|xn",         SHARING, 5000, 1},
+  {"warm_mixed",   "xr|xr",         SHARING, 5000, 1}
+};
+
+static int preparePairs(sqlite3_stmt **ap, const char *z){
+  int n = 0;
+  while( *z && *z!='|' ){
+    char sql[100];
+    check(n<8 && z[1]!=0,"invalid projection list");
+    sqlite3_snprintf(sizeof(sql),sql,
+        "SELECT sum(%c) FROM fact NOT INDEXED WHERE %c<?",z[1],z[0]);
+    ap[n++] = prepare(sql);
+    z += 2;
+  }
+  return n;
+}
+
 /* Include binding, execution, consuming all rows, and reset. Hash each
 ** result and its storage class. Include all 64 bits of a REAL. */
 static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
@@ -143,7 +196,7 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
   for(j=0; j<w->repeat; j++){
     int rc;
     sqlite3_stmt *p;
-    if( w->kind==PRESSURE || w->kind==BUDGET ){
+    if( w->kind==PRESSURE || w->kind==BUDGET || w->kind==SHARING ){
       p = ap[j];
     }else{
       p = ap[ap[1] ? j%3 : 0];
@@ -178,7 +231,7 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
 /* Read counters using a fresh statement, outside the timed region. */
 typedef struct Metrics Metrics;
 struct Metrics {
-  int a[21];
+  int a[24];
   char zKernel[16];
   char zDecision[16];
 };
@@ -188,7 +241,7 @@ static void stats(Metrics *m){
   int i;
   memset(m,0,sizeof(*m));
   if( sqlite3_step(p)==SQLITE_ROW ){
-    for(i=0; i<sqlite3_column_count(p) && i<21; i++){
+    for(i=0; i<sqlite3_column_count(p) && i<24; i++){
       if( i==6 || i==17 ){
         const unsigned char *z = sqlite3_column_text(p,i);
         if( z ) sqlite3_snprintf(16,i==6 ? m->zKernel : m->zDecision,"%s",z);
@@ -211,13 +264,21 @@ static void prime(const Work *w){
   }
 }
 static void measure(const Work *w, const char *mode, int trials){
-  sqlite3_stmt *p[5] = {0};
+  sqlite3_stmt *p[8] = {0};
+  sqlite3_stmt *before[8] = {0};
+  Work prep = *w;
   int i, j;
   Metrics prev, cur;
   int primed = w->kind==PRESSURE || w->kind==BUDGET;
   int warm = w->kind==WARM || w->kind==ALTWARM;
   int series = w->kind==SERIES || w->kind==ALTERNATE;
-  p[0] = prepare(w->zSql);
+  if( w->kind==SHARING ){
+    const char *z = strchr(w->zSql,'|');
+    prep.repeat = preparePairs(before,w->zSql);
+    check(z && preparePairs(p,z+1)==w->repeat,"invalid workload");
+  }else{
+    p[0] = prepare(w->zSql);
+  }
   if( w->kind==ALTERNATE || w->kind==ALTWARM ){
     p[1] = prepare("SELECT sum(n) FROM fact WHERE x<?");
     p[2] = prepare("SELECT count(*) FROM fact WHERE x<?");
@@ -241,6 +302,10 @@ static void measure(const Work *w, const char *mode, int trials){
     if( w->kind==BUILD || w->kind==WRITE ) execSql("BEGIN");
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=ON");
     if( primed ) prime(w);
+    if( w->kind==SHARING ){
+      execSql("BEGIN");
+      run(&prep,before,i);
+    }
     stats(&prev);
     ms = nowMs();
     if( series ) execSql("BEGIN");
@@ -248,7 +313,7 @@ static void measure(const Work *w, const char *mode, int trials){
     if( series ) execSql("COMMIT");
     ms = nowMs()-ms;
     stats(&cur);
-    if( primed ) execSql("COMMIT");
+    if( primed || w->kind==SHARING ) execSql("COMMIT");
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=OFF");
     if( w->kind==BUILD ) execSql("COMMIT");
     if( w->kind==WRITE ) execSql("ROLLBACK");
@@ -257,11 +322,16 @@ static void measure(const Work *w, const char *mode, int trials){
     for(j=0; j<4; j++) printf(",%d",cur.a[j]-prev.a[j]);
     printf(",%d,%d",cur.a[4],cur.a[8]-prev.a[8]);
     for(j=11; j<=16; j++) printf(",%d",cur.a[j]-prev.a[j]);
-    printf(",%s,%d,%s,%d,%d\n",cur.zDecision,cur.a[18],cur.zKernel,
+    printf(",%s,%d,%s,%d,%d",cur.zDecision,cur.a[18],cur.zKernel,
            cur.a[19],cur.a[20]);
+    for(j=21; j<24; j++) printf(",%d",cur.a[j]-prev.a[j]);
+    printf(",%d,%d\n",cur.a[7],prev.a[4]);
   }
   if( warm ) execSql("COMMIT");
-  for(i=0; i<5; i++) OK(sqlite3_finalize(p[i]));
+  for(i=0; i<8; i++){
+    OK(sqlite3_finalize(p[i]));
+    OK(sqlite3_finalize(before[i]));
+  }
   fflush(stdout);
 }
 
@@ -270,18 +340,19 @@ int main(int argc, char **argv){
   const char *mode;
   sqlite3_stmt *p;
   if( argc!=4 && argc!=5 ){
-    fprintf(stderr,"Usage: %s DB create ROWS | DB stock|off|on|adaptive TRIALS"
-                   " [short|extra|tiny|budget|scans]\n",argv[0]);
+    fprintf(stderr,"Usage: %s DB create|create-wide ROWS | DB "
+                   "stock|off|on|adaptive|shared TRIALS"
+                   " [short|extra|tiny|budget|scans|sharing]\n",argv[0]);
     return 1;
   }
   mode = argv[2];
-  if( strcmp(mode,"create")==0 ){
+  if( strcmp(mode,"create")==0 || strcmp(mode,"create-wide")==0 ){
     FILE *in = fopen(argv[1],"rb");
     check(!in,"choose a new database file");
     nRow = atoi(argv[3]);
     check(nRow>=1 && nRow<=10000000,"row count");
     OK(sqlite3_open(argv[1],&db));
-    populate();
+    populate(strcmp(mode,"create-wide")==0);
     OK(sqlite3_close(db));
     return 0;
   }
@@ -290,7 +361,14 @@ int main(int argc, char **argv){
   OK(sqlite3_open_v2(argv[1],&db,SQLITE_OPEN_READWRITE,0));
   execSql("PRAGMA cache_size=-1200000; PRAGMA mmap_size=0;"
           "PRAGMA temp_store=MEMORY");
-  if( strcmp(mode,"adaptive")==0 ){
+  if( strcmp(mode,"shared")==0 ){
+    execSql("PRAGMA column_scan_shared=ON");
+    p = prepare("PRAGMA column_scan_shared");
+    check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
+          "shared columns unavailable");
+    OK(sqlite3_finalize(p));
+  }
+  if( strcmp(mode,"adaptive")==0 || strcmp(mode,"shared")==0 ){
     execSql("PRAGMA column_scan=ON;PRAGMA column_scan_adaptive=ON");
     p = prepare("PRAGMA column_scan_adaptive");
     check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
@@ -318,7 +396,15 @@ int main(int argc, char **argv){
   puts("mode,rows,workload,trial,calls,ms,checksum,builds,hits,streams,"
        "fallbacks,bytes,evictions,bypasses,probes,rejections,budget_streams,"
        "deferred,calibrations,decision,estimated_rows,kernel,avx2_ns,"
-       "avx512_ns");
+       "avx512_ns,column_builds,column_reuses,partial_hits,entries,"
+       "bytes_before");
+  if( argc==5 && strcmp(argv[4],"sharing")==0 ){
+    for(i=0; i<(int)(sizeof(overlap)/sizeof(Work)); i++){
+      measure(&overlap[i],mode,trials);
+    }
+    OK(sqlite3_close(db));
+    return 0;
+  }
   for(i=0; i<(int)(sizeof(workloads)/sizeof(Work)); i++){
     const char *z = argc==5 ? argv[4] : "";
     const Work *w = &workloads[i];

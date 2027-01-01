@@ -1756,7 +1756,7 @@ struct sqlite3 {
       int flags;                 /* Affinities and grouping mode */
       int iMod;                  /* Optional divisor of the grouping key */
       int nByte;                 /* Bytes used by this projection */
-    } a[4];                      /* Most recently used entry first */
+    } a[8];                      /* Four pairs or eight single columns */
     u32 iVersion;                /* Pager version of this snapshot */
     int nEntry;                  /* Number of occupied slots */
     int nByte;                   /* Total bytes of retained blocks */
@@ -1765,6 +1765,7 @@ struct sqlite3 {
     const char *zKernel;        /* Last kernel selected */
     u32 nBuild, nHit, nStream, nFallback;
     u32 nEvict, nGroup, nReal;
+    u32 nColumn, nReuse, nPartial; /* Shared column statistics */
     struct ColumnProjection pending; /* Last miss deferred under pressure */
     u32 nBypass, nProbe, nReject, nBudget, nDefer, nTune;
     const char *zDecision;       /* Most recent eligible scan */
@@ -1985,6 +1986,7 @@ struct sqlite3 {
 # define SQLITE_ColumnScan    HI(0x00080) /* Try packed aggregates */
 # define SQLITE_ColumnReuse   HI(0x00100) /* Keep unchanged projections */
 # define SQLITE_ColumnAdapt   HI(0x00200) /* Plan and tune column scans */
+# define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
 void sqlite3ColumnScanClear(sqlite3*);
 #endif
 

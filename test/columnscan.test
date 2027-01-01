@@ -444,4 +444,131 @@ do_test 6.0 {
   db function sum -argcount 1 {apply {{v} {return 54}}}
   db eval {SELECT sum(y) FROM t WHERE x=1}
 } 54
+
+# Keep NULL positions independently so that re-pairing two columns
+# cannot silently drop rows that were absent from the original pair.
+do_test 7.0 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA column_scan_shared;
+    PRAGMA column_scan=ON;
+    PRAGMA column_scan_shared=ON;
+    PRAGMA column_scan_reuse=ON;
+    CREATE TABLE s(a,b,c,d,r REAL);
+    INSERT INTO s VALUES(1,10,NULL,3,1.5),(NULL,20,6,0,-9.25),
+           (3,NULL,7,1,2),(4,40,8,0,NULL),(5,50,9,-1,5);
+    SELECT sum(b) FROM s WHERE a<5;
+  }
+} {0 50}
+do_test 7.1 {
+  set st [colstats]
+  set pair [lindex $st 4]
+  list [lindex $st 7] [lindex $st 17] [lrange $st 21 23]
+} {2 build {2 0 0}}
+do_execsql_test 7.2 {SELECT sum(c) FROM s WHERE a>=1} 24
+do_test 7.3 {
+  set st [colstats]
+  list [expr {2*[lindex $st 4]==3*$pair}] [lindex $st 17] [lrange $st 21 23]
+} {1 partial {3 1 1}}
+do_execsql_test 7.4 {
+  SELECT sum(b) FROM s WHERE c>0;
+  SELECT count(*) FROM s WHERE c>=6;
+  SELECT sum(a) FROM s WHERE b>=0;
+  SELECT sum(b) FROM s;
+  SELECT count(c) FROM s WHERE a>=1;
+} {110 4 10 120 3}
+do_test 7.5 {
+  set st [colstats]
+  list [lrange $st 0 3] [lindex $st 7] [lrange $st 21 23]
+} {{2 5 0 0} 3 {3 9 1}}
+
+# Reuse an integer operand on either side of a REAL comparison.
+do_execsql_test 7.6 {
+  SELECT sum(a) FROM s WHERE r>=0;
+  SELECT sum(r) FROM s WHERE a<6;
+  SELECT sum(c) FROM s WHERE r<0;
+  SELECT sum(r) FROM s WHERE r>0;
+} {9 8.5 6 8.5}
+do_test 7.7 {
+  set st [colstats]
+  list [lindex $st 7] [lindex $st 10] [lrange $st 21 23]
+} {4 4 {4 15 2}}
+
+# A remainder must not overwrite the raw input. A grouped query with
+# NULLs falls back without damaging the cached scalar inputs.
+do_execsql_test 7.8 {
+  SELECT d%2,sum(d) FROM s GROUP BY 1;
+  SELECT sum(d) FROM s WHERE d>=1;
+  SELECT a,sum(b) FROM s GROUP BY a;
+  SELECT sum(b) FROM s WHERE a<5;
+} {-1 -1 0 0 1 4 4 {} 20 1 10 3 {} 4 40 5 50 50}
+do_test 7.9 {
+  set st [colstats]
+  list [lindex $st 3] [lindex $st 9] [lindex $st 17] [lindex $st 21]
+} {1 1 hit 5}
+do_execsql_test 7.10 {
+  PRAGMA column_scan_shared=ON;
+  SELECT sum(d) FROM s;
+} 3
+do_test 7.11 {lindex [colstats] 17} hit
+do_execsql_test 7.12 {PRAGMA column_scan_shared=OFF}
+do_test 7.13 {lindex [colstats] 4} 0
+do_execsql_test 7.14 {SELECT sum(b) FROM s WHERE a<5} 50
+do_test 7.15 {lindex [colstats] 7} 1
+do_execsql_test 7.16 {PRAGMA column_scan_shared=ON}
+do_test 7.17 {lindex [colstats] 4} 0
+do_execsql_test 7.18 {
+  SELECT sum(b) FROM s;
+  BEGIN;
+  UPDATE s SET b=12 WHERE a=1;
+  SELECT sum(b) FROM s;
+  ROLLBACK;
+} {120 122}
+do_test 7.19 {lindex [colstats] 4} 0
+do_execsql_test 7.20 {
+  SELECT sum(b) FROM s;
+  PRAGMA shrink_memory;
+} 120
+do_test 7.21 {lindex [colstats] 4} 0
+
+# Build enough rows for SIMD, a short tail, and a late rejection.
+do_execsql_test 7.22 {
+  CREATE TABLE t(a,b,c,d,e,f,g,h,i,j);
+  WITH RECURSIVE q(n) AS (
+    VALUES(1) UNION ALL SELECT n+1 FROM q WHERE n<32771
+  ) INSERT INTO t SELECT
+      CASE WHEN n%2 THEN 1 END, CASE WHEN n%3 THEN 2 END,
+      3,4,5,6,7,8,9,CASE n WHEN 32770 THEN 'bad' ELSE 10 END FROM q;
+  PRAGMA column_scan_adaptive=ON;
+  SELECT sum(b) FROM t WHERE a=1;
+  SELECT sum(c) FROM t WHERE b=2;
+  SELECT count(a) FROM t WHERE c=3;
+} {21848 65544 16386}
+do_test 7.23 {
+  set size [lindex [colstats] 4]
+  db eval {SELECT sum(j) FROM t WHERE c=3}
+} 327700.0
+do_test 7.24 {
+  set st [colstats]
+  list [expr {[lindex $st 4]==$size}] [lindex $st 17]
+} {1 fallback}
+do_execsql_test 7.25 {SELECT count(*) FROM t WHERE c=3} 32771
+do_test 7.26 {lindex [colstats] 17} hit
+
+# Fill the remaining four slots, counting the negative entry. The
+# oldest column becomes an active input during the next admission.
+do_execsql_test 7.27 {
+  SELECT count(e) FROM t WHERE d=4;
+  SELECT count(g) FROM t WHERE f=6;
+  SELECT count(h) FROM t WHERE b=2;
+} {32771 32771 21848}
+do_test 7.28 {lindex [colstats] 17} deferred
+do_execsql_test 7.29 {SELECT count(h) FROM t WHERE b=2} 21848
+do_test 7.30 {
+  set st [colstats]
+  list [lindex $st 7] [lindex $st 8] [lindex $st 17]
+} {8 1 partial}
+do_execsql_test 7.31 {SELECT count(b) FROM t WHERE h=8} 21848
+do_test 7.32 {lindex [colstats] 17} hit
 finish_test
