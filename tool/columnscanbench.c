@@ -56,11 +56,11 @@ static unsigned int randomValue(void){
 static void populate(void){
   int i;
   sqlite3_stmt *p;
-  execSql("BEGIN; CREATE TABLE fact(x INT,y INT,z INT,n INT,mixed,pad);"
+  execSql("BEGIN; CREATE TABLE fact(x INT,y INT,z INT,n INT,mixed,r REAL,pad);"
           "CREATE TABLE dim(id INTEGER PRIMARY KEY,weight INT);"
           "WITH RECURSIVE c(i) AS (VALUES(0) UNION ALL SELECT i+1"
           " FROM c WHERE i<99) INSERT INTO dim SELECT i,i%11 FROM c");
-  p = prepare("INSERT INTO fact VALUES(?1,?2,?1,?3,?4,zeroblob(40))");
+  p = prepare("INSERT INTO fact VALUES(?1,?2,?1,?3,?4,?2/7.0,zeroblob(40))");
   for(i=0; i<nRow; i++){
     int x = randomValue();
     int y = (int)randomValue()-5000;
@@ -82,6 +82,9 @@ static void populate(void){
 #define WARM 2
 #define SERIES 3
 #define WRITE 4
+#define REUSE 5
+#define ALTERNATE 6
+#define ALTWARM 7
 #define QSUM "SELECT sum(y) FROM fact WHERE x<?"
 typedef struct Work Work;
 struct Work {
@@ -96,6 +99,18 @@ static const Work workloads[] = {
   {"first", QSUM, BUILD, 5000, 1},
   {"repeat", QSUM, WARM, 5000, 1},
   {"ten_scans", QSUM, SERIES, 5000, 10},
+  {"auto_ten", QSUM, AUTO, 5000, 10},
+  {"reuse_ten", QSUM, REUSE, 5000, 10},
+  {"alternate", QSUM, ALTERNATE, 5000, 9},
+  {"alternate_warm", QSUM, ALTWARM, 5000, 9},
+  {"real_first", "SELECT sum(r) FROM fact WHERE x<?", BUILD, 5000, 1},
+  {"real_repeat", "SELECT sum(r) FROM fact WHERE x<?", WARM, 5000, 1},
+  {"real_filter", "SELECT sum(r) FROM fact WHERE r<?", WARM, 1, 1},
+  {"real_count", "SELECT count(*) FROM fact WHERE r>=?", WARM, 1, 1},
+  {"group_first", "SELECT x%16,sum(y) FROM fact GROUP BY 1 ORDER BY 1",
+    BUILD, 0, 1},
+  {"group_count", "SELECT x%16,count(*) FROM fact GROUP BY 1",
+    WARM, 0, 1},
   {"count", "SELECT count(*) FROM fact WHERE x>=?", WARM, 5000, 1},
   {"equality", "SELECT count(*) FROM fact WHERE x=?", WARM, 71, 1},
   {"nullable", "SELECT sum(n) FROM fact WHERE x<?", WARM, 5000, 1},
@@ -115,12 +130,13 @@ static const Work workloads[] = {
 };
 
 /* Include binding, execution, consuming all rows, and reset. Hash each
-** integer result and its storage class, in order, for comparison. */
-static u64 run(const Work *w, sqlite3_stmt *p, int trial){
+** result and its storage class. Include all 64 bits of a REAL. */
+static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
   int j;
   u64 hash = 0;
   for(j=0; j<w->repeat; j++){
     int rc;
+    sqlite3_stmt *p = ap[ap[1] ? j%3 : 0];
     if( w->bound ){
       int v = w->bound+(trial+3*j)%9-4;
       if( w->repeat==1000 ) v = 1+(j*7919+trial*179)%nRow;
@@ -130,8 +146,15 @@ static u64 run(const Work *w, sqlite3_stmt *p, int trial){
       int k;
       for(k=0; k<sqlite3_column_count(p); k++){
         int t = sqlite3_column_type(p,k);
-        check(t==SQLITE_INTEGER || t==SQLITE_NULL,"non-integer result");
-        hash = hash*1000003 + 37*(u64)sqlite3_column_int64(p,k) + t;
+        u64 bits;
+        if( t==SQLITE_FLOAT ){
+          double r = sqlite3_column_double(p,k);
+          memcpy(&bits,&r,sizeof(bits));
+        }else{
+          check(t==SQLITE_INTEGER || t==SQLITE_NULL,"unexpected result");
+          bits = (u64)sqlite3_column_int64(p,k);
+        }
+        hash = hash*1000003 + 37*bits + t;
       }
     }
     check(rc==SQLITE_DONE,w->zName);
@@ -151,22 +174,31 @@ static void stats(int *a){
   OK(sqlite3_finalize(p));
 }
 static void measure(const Work *w, const char *mode, int trials){
-  sqlite3_stmt *p = prepare(w->zSql);
+  sqlite3_stmt *p[3] = {0};
   int i, j;
   int prev[5] = {0}, cur[5] = {0};
-  if( w->kind==WARM ) execSql("BEGIN");
+  int warm = w->kind==WARM || w->kind==ALTWARM;
+  int series = w->kind==SERIES || w->kind==ALTERNATE;
+  p[0] = prepare(w->zSql);
+  if( w->kind==ALTERNATE || w->kind==ALTWARM ){
+    p[1] = prepare("SELECT sum(n) FROM fact WHERE x<?");
+    p[2] = prepare("SELECT count(*) FROM fact WHERE x<?");
+  }
+  if( warm ) execSql("BEGIN");
   if( w->kind!=WRITE ) run(w,p,0);
   for(i=1; i<=trials; i++){
     u64 hash;
     double ms;
     if( w->kind==BUILD || w->kind==WRITE ) execSql("BEGIN");
+    if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=ON");
     stats(prev);
     ms = nowMs();
-    if( w->kind==SERIES ) execSql("BEGIN");
+    if( series ) execSql("BEGIN");
     hash = run(w,p,i);
-    if( w->kind==SERIES ) execSql("COMMIT");
+    if( series ) execSql("COMMIT");
     ms = nowMs()-ms;
     stats(cur);
+    if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=OFF");
     if( w->kind==BUILD ) execSql("COMMIT");
     if( w->kind==WRITE ) execSql("ROLLBACK");
     printf("%s,%d,%s,%d,%d,%.6f,%llu",mode,nRow,w->zName,i,w->repeat,
@@ -174,8 +206,8 @@ static void measure(const Work *w, const char *mode, int trials){
     for(j=0; j<4; j++) printf(",%d",cur[j]-prev[j]);
     printf(",%d\n",cur[4]);
   }
-  if( w->kind==WARM ) execSql("COMMIT");
-  OK(sqlite3_finalize(p));
+  if( warm ) execSql("COMMIT");
+  for(i=0; i<3; i++) OK(sqlite3_finalize(p[i]));
   fflush(stdout);
 }
 
@@ -185,7 +217,7 @@ int main(int argc, char **argv){
   sqlite3_stmt *p;
   if( argc!=4 && argc!=5 ){
     fprintf(stderr,"Usage: %s DB create ROWS | DB stock|off|on TRIALS"
-                   " [short]\n",argv[0]);
+                   " [short|extra]\n",argv[0]);
     return 1;
   }
   mode = argv[2];
@@ -222,7 +254,10 @@ int main(int argc, char **argv){
   puts("mode,rows,workload,trial,calls,ms,checksum,builds,hits,streams,"
        "fallbacks,bytes");
   for(i=0; i<(int)(sizeof(workloads)/sizeof(Work)); i++){
-    if( argc==5 && i>3 ) break;
+    if( argc==5 && strcmp(argv[4],"short")==0 && i>3 ) break;
+    if( argc==5 && strcmp(argv[4],"extra")==0
+     && (i<4 || (i>13 && strcmp(workloads[i].zName,"group_by")!=0))
+    ) continue;
     measure(&workloads[i],mode,trials);
   }
   OK(sqlite3_close(db));

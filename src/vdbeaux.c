@@ -2863,6 +2863,9 @@ void sqlite3VdbeFreeCursorNN(Vdbe *p, VdbeCursor *pCx){
     }
     case CURTYPE_BTREE: {
       assert( pCx->uc.pCursor!=0 );
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+      sqlite3_free(pCx->pGroups);
+#endif
       sqlite3BtreeCloseCursor(pCx->uc.pCursor);
       break;
     }

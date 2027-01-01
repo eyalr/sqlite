@@ -1940,20 +1940,6 @@ static void loadExt(sqlite3_context *context, int argc, sqlite3_value **argv){
 
 
 /*
-** An instance of the following structure holds the context of a
-** sum() or avg() aggregate computation.
-*/
-typedef struct SumCtx SumCtx;
-struct SumCtx {
-  double rSum;      /* Running sum as as a double */
-  double rErr;      /* Error term for Kahan-Babushka-Neumaier summation */
-  i64 iLo;          /* Sum of integer inputs is iHi*2^64 + iLo */
-  i64 iHi;          /* Net number of times iLo has overflowed */
-  i64 nAll;         /* Number of elements summed */
-  i64 nNonInt;      /* Number of non-integer values in the sum */
-};
-
-/*
 ** Do one step of the Kahan-Babushka-Neumaier summation.
 **
 ** https://en.wikipedia.org/wiki/Kahan_summation_algorithm
@@ -2085,6 +2071,19 @@ static double sumAsDouble(SumCtx *p){
   }
   return r;
 }
+
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+/* REAL-affinity inputs start with an empty integer sum. Use the same
+** compensated steps and final rounding as the ordinary aggregate. */
+void sqlite3ColumnRealStep(SumCtx *p, double r){
+  p->nNonInt++;
+  kahanBabuskaNeumaierStep(p, r);
+}
+double sqlite3ColumnRealValue(SumCtx *p){
+  assert( p->nNonInt>0 );
+  return sumAsDouble(p);
+}
+#endif
 
 /*
 ** Routines used to compute the sum, average, and total.

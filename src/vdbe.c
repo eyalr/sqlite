@@ -6643,6 +6643,9 @@ case OP_Sort: {        /* jump ncycle */
 ** This opcode leaves the cursor configured to move in forward order,
 ** from the beginning toward the end.  In other words, the cursor is
 ** configured to use Next, not Prev.
+**
+** With SQLITE_ENABLE_COLUMN_SCAN, P4 may hold a packed group plan.
+** On success, P3 points to the alternate ResultRow loop.
 */
 case OP_Rewind: {        /* jump0, ncycle */
   VdbeCursor *pC;
@@ -6667,14 +6670,24 @@ case OP_Rewind: {        /* jump0, ncycle */
     pCrsr = pC->uc.pCursor;
     assert( pCrsr );
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
+    /* Finish any pending result even if the connection settings have
+    ** changed since the previous sqlite3_step(). */
+    if( pC->pGroups ){
+      pOp = &aOp[sqlite3ColumnGroupRow(p,pOp)-1];
+      goto check_for_interrupt;
+    }
     if( (db->flags & SQLITE_ColumnScan)!=0 && pOp->opcode==OP_Rewind
      && pC->isTable && pC->iDb==0 && !pC->isEphemeral
     ){
       rc = sqlite3ColumnScan(p, pOp);
       if( rc==SQLITE_DONE ){
-        /* The result is in the accumulator. Skip the loop and AggFinal. */
+        /* Skip the scan and AggFinal, or enter the group output loop. */
         rc = SQLITE_OK;
-        pOp = &aOp[pOp->p2];
+        if( pC->pGroups ){
+          pOp = &aOp[sqlite3ColumnGroupRow(p,pOp)-1];
+        }else{
+          pOp = &aOp[pOp->p2];
+        }
         goto check_for_interrupt;
       }
       if( rc!=SQLITE_OK ) goto abort_due_to_error;

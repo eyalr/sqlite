@@ -2961,6 +2961,10 @@ static void freeTempSpace(BtShared *pBt){
 int sqlite3BtreeClose(Btree *p){
   BtShared *pBt = p->pBt;
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  if( p==p->db->aDb[0].pBt ) sqlite3ColumnScanClear(p->db);
+#endif
+
   /* Close all cursors opened via this handle.  */
   assert( sqlite3_mutex_held(p->db->mutex) );
   sqlite3BtreeEnter(p);
@@ -3801,7 +3805,15 @@ static SQLITE_NOINLINE int btreeBeginTrans(
 #endif
     }
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-    if( wrflag && p==p->db->aDb[0].pBt ) sqlite3ColumnScanClear(p->db);
+    /* The pager has checked the file header or opened the WAL snapshot.
+    ** Discard projections whenever it invalidates its own cached pages. */
+    if( p==p->db->aDb[0].pBt ){
+      u32 v = sqlite3PagerDataVersion(pBt->pPager);
+      if( wrflag || v!=p->db->colScan.iVersion ){
+        sqlite3ColumnScanClear(p->db);
+        p->db->colScan.iVersion = v;
+      }
+    }
 #endif
     p->inTrans = (wrflag?TRANS_WRITE:TRANS_READ);
     if( p->inTrans>pBt->inTransaction ){
@@ -4388,7 +4400,9 @@ static void btreeEndTransaction(Btree *p){
   pBt->bDoTruncate = 0;
 #endif
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  if( p==db->aDb[0].pBt ) sqlite3ColumnScanClear(db);
+  if( p==db->aDb[0].pBt && (db->flags & SQLITE_ColumnReuse)==0 ){
+    sqlite3ColumnScanClear(db);
+  }
 #endif
   if( p->inTrans>TRANS_NONE && db->nVdbeRead>1 ){
     /* If there are other active statements that belong to this database

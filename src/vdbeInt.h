@@ -109,6 +109,9 @@ struct VdbeCursor {
   ** on this cursor" and "the most recent seek was an exact match".
   ** For CURTYPE_PSEUDO, seekResult is the register holding the record */
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  struct ColumnGroups *pGroups; /* Private results while yielding rows */
+#endif
   /* When a new VdbeCursor is allocated, only the fields above are zeroed.
   ** The fields that follow are uninitialized, and must be individually
   ** initialized prior to first use. */
@@ -644,6 +647,7 @@ int sqlite3VdbeIdxRowid(sqlite3*, BtCursor*, i64*);
 int sqlite3VdbeExec(Vdbe*);
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
 int sqlite3ColumnScan(Vdbe*,Op*);
+int sqlite3ColumnGroupRow(Vdbe*,Op*);
 #endif
 #if !defined(SQLITE_OMIT_EXPLAIN) || defined(SQLITE_ENABLE_BYTECODE_VTAB)
 int sqlite3VdbeNextOpcode(Vdbe*,Mem*,int,int*,int*,Op**);

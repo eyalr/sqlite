@@ -7,7 +7,7 @@
 **    May you share freely, never taking more than you give.
 **
 *************************************************************************
-** Optional execution of simple integer aggregates over packed columns.
+** Optional execution of numeric aggregates over packed columns.
 ** The pager, B-tree, query planner and on-disk records are unchanged.
 */
 #include "sqliteInt.h"
@@ -18,13 +18,14 @@
 # include <unistd.h>
 #endif
 #if defined(__x86_64__) && (defined(__clang__) || __GNUC__>=8) \
-    && !defined(SQLITE_COLUMN_SCAN_SCALAR)
+    && !defined(SQLITE_COLUMN_SCAN_SCALAR) \
+    && !defined(SQLITE_OMIT_FLOATING_POINT)
 # define COLUMN_SCAN_X86 1
 # include <immintrin.h>
 #endif
 
-/* Retain at most this many bytes per connection in a read transaction.
-** Autocommit statements and larger projections reuse a single block. */
+/* Retain at most this many bytes per connection across all projections.
+** Larger projections reuse a single block. */
 #ifndef SQLITE_COLUMN_SCAN_LIMIT
 # define SQLITE_COLUMN_SCAN_LIMIT (64*1024*1024)
 #endif
@@ -34,28 +35,55 @@
 
 typedef struct ColumnBlock ColumnBlock;
 typedef struct ColumnQuery ColumnQuery;
+typedef struct ColumnGroups ColumnGroups;
+typedef struct ColumnProjection ColumnProjection;
 typedef void (*ColumnKernel)(ColumnQuery*, const int*, const int*, int);
+typedef unsigned (*ColumnMask)(ColumnQuery*, const double*);
 
-/* Each block contains the non-NULL pairs for nRow input rows. Omit
-** rows with a NULL in either field, independently of the filter bound.
-** For COUNT(*) use the filtered column for both X and Y. */
+/* Keep the two vectors just after the header, in B-tree traversal order.
+** Numeric scans skip NULL pairs. Group scans require non-NULL inputs. */
 struct ColumnBlock {
   ColumnBlock *pNext;
   int nRow;
   int nPair;
-  int a[FLEXARRAY];           /* X followed by Y at offset nBatch */
+  int iMin, iMax;             /* Key range for a grouped block */
+};
+#define COLUMN_HEADER ROUND8(sizeof(ColumnBlock))
+#define COLUMN_DATA(b) ((void*)((u8*)(b)+COLUMN_HEADER))
+
+/* If the range fits, distinct keys map to distinct low bits even when
+** the range straddles zero. The result belongs to the executing cursor. */
+#define COLUMN_NGROUP 32
+struct ColumnGroups {
+  i64 aValue[COLUMN_NGROUP];
+  u32 mask;
+  int iMin, iMax;
 };
 
-/* Normalize comparisons to (X < iBound) or (X == iBound), optionally
-** inverted. No filter is equivalent to NOT (X < INT_MIN). */
+#define COLUMN_REAL_X 1
+#define COLUMN_REAL_Y 2
+#define COLUMN_REAL   (COLUMN_REAL_X|COLUMN_REAL_Y)
+#define COLUMN_GROUP  4
+
+/* Normalize predicates to < or ==, optionally inverted. For a REAL
+** comparison, exchange the operands instead of incrementing the bound. */
 struct ColumnQuery {
   int iX, iY;
+  int flags;
+  int iMod;
   int iBound;
   int bEq;
   int bInvert;
+  int bReverse;
+  int bAll;
   int bSum;
   i64 nMatch;
   i64 iSum;
+  double rBound;
+  SumCtx real;
+  ColumnKernel kernel;
+  ColumnMask xMask;
+  ColumnGroups *pGroup;
 };
 
 static void columnFree(ColumnBlock *p){
@@ -66,17 +94,65 @@ static void columnFree(ColumnBlock *p){
   }
 }
 
-/* Called on a write upgrade, transaction end, or explicit cache release. */
-void sqlite3ColumnScanClear(sqlite3 *db){
-  ColumnBlock *p = db->colScan.pList;
-  db->colScan.pList = 0;
-  db->colScan.iRoot = 0;
-  db->colScan.nByte = 0;
-  columnFree(p);
+static void columnDropLast(sqlite3 *db){
+  ColumnProjection *p;
+  assert( db->colScan.nEntry>0 );
+  p = &db->colScan.a[--db->colScan.nEntry];
+  db->colScan.nByte -= p->nByte;
+  columnFree(p->pList);
 }
 
-/* Reserve about half the L1 data cache for the pair of input vectors.
-** Round down to a multiple of the widest vector size. */
+/* The pager version is checked when a new B-tree transaction opens. */
+void sqlite3ColumnScanClear(sqlite3 *db){
+  while( db->colScan.nEntry ) columnDropLast(db);
+  assert( db->colScan.nByte==0 );
+}
+
+/* A hit moves the projection to the front, including negative entries
+** for data that requires the ordinary interpreter. */
+static ColumnProjection *columnFind(sqlite3 *db, Pgno root, ColumnQuery *q){
+  ColumnProjection *a = db->colScan.a;
+  int i;
+  for(i=0; i<db->colScan.nEntry; i++){
+    if( a[i].iRoot==root && a[i].iX==q->iX && a[i].iY==q->iY
+     && a[i].flags==q->flags && a[i].iMod==q->iMod
+    ){
+      ColumnProjection t = a[i];
+      memmove(a+1,a,i*sizeof(*a));
+      *a = t;
+      return a;
+    }
+  }
+  return 0;
+}
+
+/* Charge in-flight blocks against the same budget as retained ones. */
+static void columnMakeRoom(sqlite3 *db, int nByte, int nSlot){
+  while( db->colScan.nByte>SQLITE_COLUMN_SCAN_LIMIT-nByte
+      || db->colScan.nEntry+nSlot>ArraySize(db->colScan.a) ){
+    columnDropLast(db);
+    db->colScan.nEvict++;
+  }
+}
+
+static void columnSave(
+  sqlite3 *db, Pgno root, ColumnQuery *q, ColumnBlock *pList, int nByte
+){
+  ColumnProjection *a = db->colScan.a;
+  columnMakeRoom(db,nByte,1);
+  memmove(a+1,a,db->colScan.nEntry*sizeof(*a));
+  a->iRoot = root;
+  a->iX = q->iX;
+  a->iY = q->iY;
+  a->flags = q->flags;
+  a->iMod = q->iMod;
+  a->pList = pList;
+  a->nByte = nByte;
+  db->colScan.nByte += nByte;
+  db->colScan.nEntry++;
+}
+
+/* Reserve about half the L1 data cache for the pair of input vectors. */
 static int columnBatchSize(void){
   int n = 2048;
 #if defined(__linux__) && defined(_SC_LEVEL1_DCACHE_SIZE)
@@ -163,38 +239,213 @@ static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
 #endif /* SQLITE_COLUMN_SCAN_NO_AVX512 */
 #endif /* COLUMN_SCAN_X86 */
 
-static ColumnKernel columnKernel(sqlite3 *db){
 #ifdef COLUMN_SCAN_X86
+/* Return one bit per selected row. Process set bits in increasing order
+** so that a REAL sum rounds exactly as it does in sumStep(). */
+__attribute__((target("avx2")))
+static unsigned columnMask2(ColumnQuery *q, const double *x){
+  __m256d bound = _mm256_set1_pd(q->rBound);
+  int j;
+  unsigned m = 0;
+  for(j=0; j<8; j+=4){
+    __m256d a = _mm256_loadu_pd(x+j);
+    __m256d b = q->bEq ? _mm256_cmp_pd(a,bound,_CMP_EQ_OQ) :
+                q->bReverse ? _mm256_cmp_pd(bound,a,_CMP_LT_OQ)
+                            : _mm256_cmp_pd(a,bound,_CMP_LT_OQ);
+    m |= (unsigned)_mm256_movemask_pd(b)<<j;
+  }
+  return q->bInvert ? m^255 : m;
+}
+
+#ifndef SQLITE_COLUMN_SCAN_NO_AVX512
+__attribute__((target("avx512f")))
+static unsigned columnMask512(ColumnQuery *q, const double *x){
+  __m512d a = _mm512_loadu_pd(x);
+  __m512d b = _mm512_set1_pd(q->rBound);
+  unsigned m = q->bEq ? _mm512_cmp_pd_mask(a,b,_CMP_EQ_OQ) :
+               q->bReverse ? _mm512_cmp_pd_mask(b,a,_CMP_LT_OQ)
+                           : _mm512_cmp_pd_mask(a,b,_CMP_LT_OQ);
+  return q->bInvert ? m^255 : m;
+}
+#endif
+#endif
+
+static void columnRealAdd(ColumnQuery *q, double y){
+  q->nMatch++;
+  if( q->bSum ){
+    if( q->flags & COLUMN_REAL_Y ){
+      sqlite3ColumnRealStep(&q->real,y);
+    }else{
+      q->iSum += (i64)y;
+    }
+  }
+}
+
+static void columnReal(ColumnQuery *q, double *x, double *y, int n){
+  int i = 0;
+#ifdef COLUMN_SCAN_X86
+  if( q->xMask ){
+    for(; i+8<=n; i+=8){
+      unsigned m = q->xMask(q,x+i);
+      if( !q->bSum ){
+        q->nMatch += __builtin_popcount(m);
+        continue;
+      }
+      while( m ){
+        int j = __builtin_ctz(m);
+        columnRealAdd(q,y[i+j]);
+        m &= m-1;
+      }
+    }
+  }
+#endif
+  for(; i<n; i++){
+    int b = q->bEq ? x[i]==q->rBound :
+            q->bReverse ? q->rBound<x[i] : x[i]<q->rBound;
+    if( q->bAll || (b ^ q->bInvert) ) columnRealAdd(q,y[i]);
+  }
+}
+
+static void columnKernel(sqlite3 *db, ColumnQuery *q){
+  db->colScan.zKernel = "scalar";
+  q->kernel = columnScalar;
+#ifdef COLUMN_SCAN_X86
+  if( q->bAll && (q->flags & COLUMN_REAL) ) return;
 #ifndef SQLITE_COLUMN_SCAN_NO_AVX512
   if( __builtin_cpu_supports("avx512f") ){
     db->colScan.zKernel = "avx512f";
-    return columnAvx512;
+    q->kernel = columnAvx512;
+    q->xMask = columnMask512;
+    return;
   }
 #endif
   if( __builtin_cpu_supports("avx2") ){
     db->colScan.zKernel = "avx2";
-    return columnAvx2;
+    q->kernel = columnAvx2;
+    q->xMask = columnMask2;
   }
 #endif
-  db->colScan.zKernel = "scalar";
-  return columnScalar;
+}
+
+/* Recognize a direct physical column or the integer remainder of one.
+** Only the group key may include a remainder. */
+static int columnKey(Expr *e, SrcItem *s, int *pMod){
+  if( pMod && e->op==TK_REM ){
+    Expr *d = e->pRight;
+    if( d->op!=TK_INTEGER || !ExprUseUValue(d)
+     || d->u.iValue<1 || d->u.iValue>COLUMN_NGROUP
+    ) return -1;
+    *pMod = d->u.iValue;
+    e = e->pLeft;
+  }
+  if( (e->op!=TK_COLUMN && e->op!=TK_AGG_COLUMN)
+   || e->iTable!=s->iCursor || e->iColumn<0
+   || e->iColumn>=s->pSTab->nCol
+   || s->pSTab->aCol[e->iColumn].affinity==SQLITE_AFF_REAL
+  ) return -1;
+  return e->iColumn;
 }
 
 /*
-** Accept only a complete, forward, single-table aggregate loop after
-** the planner has chosen a full scan. Check register flow as well as
-** opcodes. No function calls, extra predicates, index accesses or
-** expression evaluation may be skipped. A debug build can release a
-** temporary register after a comparison or an aggregate step.
+** Add an alternative output loop only for SELECT key, SUM(value) or
+** COUNT(*) from a single rowid table grouped by that same ascending key.
+** P4 on Rewind describes the projection. P3 is the output loop address.
+** The sorter plan remains intact if execution declines the fast path.
+*/
+void sqlite3ColumnGroupPlan(
+  Parse *pParse, Select *p, AggInfo *agg, int addr, int end
+){
+  Vdbe *v = pParse->pVdbe;
+  Op *r;
+  SrcItem *s;
+  Expr *f;
+  FuncDef *def;
+  int x, y, bSum;
+  int mod = 0, mod2 = 0;
+  u32 *a;
+  if( pParse->db->mallocFailed || addr<1 || p->pSrc->nSrc!=1
+   || p->pPrior || p->pNext || p->pLimit || p->iLimit
+   || !p->pGroupBy || p->pWhere || p->pHaving || (p->selFlags & SF_Distinct)
+   || p->pGroupBy->nExpr!=1 || p->pGroupBy->a[0].fg.sortFlags
+   || p->pEList->nExpr!=2 || agg->nFunc!=1
+   || agg->aFunc[0].iDistinct>=0 || agg->aFunc[0].iOBTab>=0
+  ) return;
+  r = sqlite3VdbeGetOp(v,addr);
+  s = &p->pSrc->a[0];
+  if( r->opcode!=OP_Rewind || r->p1!=s->iCursor || r->p3
+   || r->p4type!=P4_NOTUSED || !IsOrdinaryTable(s->pSTab)
+   || !HasRowid(s->pSTab) || (s->pSTab->tabFlags & TF_HasGenerated)
+  ) return;
+  f = p->pEList->a[1].pExpr;
+  def = agg->aFunc[0].pFunc;
+  if( f!=agg->aFunc[0].pFExpr || f->op!=TK_AGG_FUNCTION
+   || ExprHasProperty(f,EP_WinFunc|EP_Distinct)
+   || !def || (def->funcFlags & SQLITE_FUNC_BUILTIN)==0
+  ) return;
+  x = columnKey(p->pGroupBy->a[0].pExpr,s,&mod);
+  if( x<0 ) return;
+  /* GROUP BY 1 may have replaced the first result expression with a
+  ** reference to the register containing the group key. */
+  if( p->pGroupBy->a[0].u.x.iOrderByCol!=1
+   && (x!=columnKey(p->pEList->a[0].pExpr,s,&mod2) || mod!=mod2)
+  ) return;
+  bSum = strcmp(def->zName,"sum")==0;
+  if( bSum && f->x.pList && f->x.pList->nExpr==1 ){
+    y = columnKey(f->x.pList->a[0].pExpr,s,0);
+    if( y<0 ) return;
+  }else if( strcmp(def->zName,"count")==0 && !f->x.pList ){
+    y = x;
+  }else{
+    return;
+  }
+  a = sqlite3DbMallocRawNN(pParse->db,5*sizeof(u32));
+  if( a==0 ) return;
+  a[0] = 4;
+  a[1] = x;
+  a[2] = y;
+  a[3] = bSum;
+  a[4] = mod;
+  sqlite3VdbeChangeP4(v,addr,(char*)a,P4_INTARRAY);
+  sqlite3VdbeChangeP3(v,addr,sqlite3VdbeCurrentAddr(v));
+  sqlite3VdbeAddOp2(v,OP_ResultRow,pParse->nMem+1,2);
+  pParse->nMem += 2;
+  sqlite3VdbeGoto(v,addr);
+  sqlite3VdbeGoto(v,end);
+}
+
+/* Write one row and branch to ResultRow, or jump to the end of SELECT.
+** The bounded result survives cache eviction and early statement reset
+** releases it with the cursor. */
+int sqlite3ColumnGroupRow(Vdbe *v, Op *r){
+  ColumnGroups *g = v->apCsr[r->p1]->pGroups;
+  Mem *out = &v->aMem[v->aOp[r->p3].p1];
+  assert( v->aOp[r->p3].opcode==OP_ResultRow );
+  if( g->mask ){
+    int k = g->iMin;
+    int j;
+    while( (g->mask & (1u<<((u32)k % COLUMN_NGROUP)))==0 ) k++;
+    j = (u32)k % COLUMN_NGROUP;
+    g->mask &= ~(1u<<j);
+    sqlite3VdbeMemSetInt64(out,k);
+    sqlite3VdbeMemSetInt64(out+1,g->aValue[j]);
+    return r->p3;
+  }
+  return r->p3+2;
+}
+
+/*
+** Check the complete aggregate loop and register flow after planning.
+** Do not skip calls, additional predicates, indexes or expressions.
 */
 static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
   Op *a = v->aOp;
   Op *p;
   Op *end;
   Op *arg;
+  Op *cmp = 0;
   FuncDef *f;
   int addr = (int)(r-a);
-  if( !v->readOnly || v->nCursor!=1 || v->pFrame!=0
+  if( v->nCursor!=1
    || (addr!=3 && (addr!=4 || a[3].opcode!=OP_Explain))
    || a[1].opcode!=OP_Null || a[2].opcode!=OP_OpenRead
    || a[2].p1!=r->p1 || a[2].p3!=0 || a[2].p5!=0
@@ -212,13 +463,20 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
   if( !q->bSum && strcmp(f->zName,"count")!=0 ) return 0;
   q->iX = r[1].p2;
   p = &r[2];
+#ifndef SQLITE_OMIT_FLOATING_POINT
+  if( p->opcode==OP_RealAffinity && p->p1==r[1].p3 ){
+    q->flags |= COLUMN_REAL_X;
+    p++;
+  }
+#endif
   if( p->opcode==OP_AggStep || p->opcode==OP_AggStep1 ){
     arg = &r[1];
+    q->bAll = 1;
     q->iBound = INT_MIN;
     q->bInvert = 1;
+    if( q->flags & COLUMN_REAL_X ) q->flags |= COLUMN_REAL_Y;
   }else{
-    Mem *m;
-    if( p->p3!=r[1].p3 || p->p2!=r->p2-1
+    if( p->p3!=r[1].p3 || p->p2!=r->p2-1 || p->p1==p->p3
      || (p->p5 & (SQLITE_JUMPIFNULL|SQLITE_NULLEQ))!=SQLITE_JUMPIFNULL
     ) return 0;
     switch( p->opcode ){
@@ -226,25 +484,20 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
       case OP_Eq: case OP_Ne: break;
       default: return 0;
     }
-    /* The comparison jumps past the step when the predicate is false. */
-    if( p->p1==p->p3 ) return 0;
-    m = &v->aMem[p->p1];
-    if( (m->flags & MEM_Int)==0 || m->u.i<INT_MIN || m->u.i>INT_MAX ){
-      return 0;
-    }
-    q->iBound = (int)m->u.i;
-    if( p->opcode==OP_Gt || p->opcode==OP_Le ){
-      if( q->iBound==INT_MAX ) return 0;
-      q->iBound++;
-    }
-    q->bEq = p->opcode==OP_Ne || p->opcode==OP_Eq;
-    q->bInvert = p->opcode==OP_Eq || p->opcode==OP_Lt || p->opcode==OP_Le;
-    p++;
+    cmp = p++;
     if( p->opcode==OP_ReleaseReg ) p++;
     arg = 0;
     if( p->opcode==OP_Column ){
-      if( p->p1!=r->p1 || p->p5 || p->p3==r[2].p1 ) return 0;
+      if( p->p1!=r->p1 || p->p5 || p->p3==cmp->p1 ) return 0;
       arg = p++;
+#ifndef SQLITE_OMIT_FLOATING_POINT
+      if( p->opcode==OP_RealAffinity && p->p1==arg->p3 ){
+        q->flags |= COLUMN_REAL_Y;
+        p++;
+      }
+#endif
+    }else if( q->flags & COLUMN_REAL_X ){
+      q->flags |= COLUMN_REAL_Y;
     }
   }
   if( p>=end-1 || (p->opcode!=OP_AggStep && p->opcode!=OP_AggStep1)
@@ -255,14 +508,41 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
   q->iY = arg ? arg->p2 : q->iX;
   p++;
   if( p->opcode==OP_ReleaseReg ) p++;
-  return p==end-1;
+  if( p!=end-1 ) return 0;
+  if( cmp ){
+    Mem *m = &v->aMem[cmp->p1];
+    int op = cmp->opcode;
+    q->bEq = op==OP_Ne || op==OP_Eq;
+    q->bInvert = op==OP_Eq || op==OP_Lt || op==OP_Le;
+    if( q->flags & COLUMN_REAL ){
+      if( m->flags & MEM_Real ){
+        q->rBound = m->u.r;
+      }else if( (m->flags & MEM_Int) && m->u.i>=-9007199254740992LL
+             && m->u.i<=9007199254740992LL ){
+        q->rBound = (double)m->u.i;
+      }else{
+        return 0;
+      }
+      q->bReverse = op==OP_Gt || op==OP_Le;
+      q->bInvert ^= q->bReverse;
+    }else{
+      if( (m->flags & MEM_Int)==0 || m->u.i<INT_MIN || m->u.i>INT_MAX ){
+        return 0;
+      }
+      q->iBound = (int)m->u.i;
+      if( op==OP_Gt || op==OP_Le ){
+        if( q->iBound==INT_MAX ) return 0;
+        q->iBound++;
+      }
+    }
+  }
+  return 1;
 }
 
 /*
-** Decode only the prefix necessary for this pair of columns. Accept
-** local records with single-byte header fields in that prefix. On any
-** unfamiliar encoding, missing field, or bad length, let OP_Column handle
-** the original record, including defaults, overflow and error reporting.
+** Inspect only local records with a single-byte header length and serial
+** types through the last required field. Any other encoding, missing
+** field or unexpected size sends the original record to OP_Column.
 */
 static int columnDecode(
   BtCursor *c,
@@ -275,6 +555,7 @@ static int columnDecode(
   const u8 *z = sqlite3BtreePayloadFetch(c,&local);
   int i, last = MAX(q->iX,q->iY);
   int x = 0, y = 0;
+  double rx = 0, ry = 0;
   int skip = 0;
   if( n!=local || n<2 ) return 0;
   hdr = off = z[0];
@@ -290,46 +571,99 @@ static int columnDecode(
         skip = 1;
       }else{
         Mem m;
-        if( t>4 && t!=8 && t!=9 ) return 0;
+        if( t>9 ) return 0;
         sqlite3VdbeSerialGet(z+off,t,&m);
-        if( i==q->iX ) x = (int)m.u.i;
-        if( i==q->iY ) y = (int)m.u.i;
+        if( q->flags & COLUMN_REAL ){
+          int mask = (i==q->iX ? COLUMN_REAL_X : 0)
+                   | (i==q->iY ? COLUMN_REAL_Y : 0);
+          double v;
+          if( (q->flags & mask)!=mask && t>=5 && t<=7 ) return 0;
+          if( m.flags & MEM_Null ) return 0;
+          v = t==7 ? m.u.r : (double)m.u.i;
+          if( i==q->iX ) rx = v;
+          if( i==q->iY ) ry = v;
+        }else{
+          if( t>=5 && t<=7 ) return 0;
+          if( i==q->iX ) x = (int)m.u.i;
+          if( i==q->iY ) y = (int)m.u.i;
+        }
       }
     }
     off += len;
   }
   if( last+2==(int)hdr && off!=n ) return 0;
-  if( !skip ){
-    b->a[b->nPair] = x;
-    b->a[nBatch+b->nPair] = y;
-    b->nPair++;
+  if( skip ) return q->pGroup==0;
+  if( q->flags & COLUMN_REAL ){
+    double *a = COLUMN_DATA(b);
+    a[b->nPair] = rx;
+    a[nBatch+b->nPair] = ry;
+  }else{
+    int *a = COLUMN_DATA(b);
+    if( q->pGroup ){
+      if( q->iMod ) x %= q->iMod;
+      if( b->iMin>x ) b->iMin = x;
+      if( b->iMax<x ) b->iMax = x;
+    }
+    a[b->nPair] = x;
+    a[nBatch+b->nPair] = y;
+  }
+  b->nPair++;
+  return 1;
+}
+
+/* Compare a block once per group while it fits in L1. A sparse or wide
+** range is left to the original sorter before producing any output. */
+static int columnReduce(ColumnQuery *q, ColumnBlock *b, int nBatch){
+  int *a = COLUMN_DATA(b);
+  if( q->pGroup ){
+    ColumnGroups *g = q->pGroup;
+    i64 k;
+    if( g->iMin>b->iMin ) g->iMin = b->iMin;
+    if( g->iMax<b->iMax ) g->iMax = b->iMax;
+    if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
+    for(k=b->iMin; k<=b->iMax; k++){
+      int j = (u32)k % COLUMN_NGROUP;
+      q->iBound = (int)k;
+      q->nMatch = q->iSum = 0;
+      q->kernel(q,a,a+nBatch,b->nPair);
+      if( q->nMatch ){
+        g->mask |= 1u<<j;
+        g->aValue[j] += q->bSum ? q->iSum : q->nMatch;
+      }
+    }
+  }else if( q->flags & COLUMN_REAL ){
+    double *x = COLUMN_DATA(b);
+    columnReal(q,x,x+nBatch,b->nPair);
+  }else{
+    q->kernel(q,a,a+nBatch,b->nPair);
   }
   return 1;
 }
 
 /*
-** Return SQLITE_DONE if this replaces the Rewind through AggFinal
-** instructions. Return SQLITE_OK to rewind and execute the original
-** program. Do not publish partial results on fallback or error.
+** Return SQLITE_DONE after replacing a scan, or SQLITE_OK to rewind
+** and run the original bytecode. Never expose a partial result.
 */
 int sqlite3ColumnScan(Vdbe *v, Op *r){
   sqlite3 *db = v->db;
   VdbeCursor *pCur = v->apCsr[r->p1];
   BtCursor *c = pCur->uc.pCursor;
   ColumnQuery q;
-  ColumnKernel kernel;
+  ColumnProjection *hit;
   ColumnBlock *b;
   ColumnBlock *pList = 0;
-  Mem *out;
+  ColumnBlock **ppNext = &pList;
+  Mem *out = 0;
   int nBatch, sz;
   int nRow = 0;
   int nByte = 0;
   int rc = SQLITE_OK;
   int empty;
-  int retain = !db->autoCommit;
+  int retain = !db->autoCommit || (db->flags & SQLITE_ColumnReuse)!=0;
 
   /* Leave progress callbacks and nested or writable statements alone. */
-  if( db->nVdbeExec!=1 || db->nVdbeWrite || sizeof(int)!=4
+  if( !v->readOnly || v->pFrame || db->nVdbeExec!=1 || db->nVdbeWrite
+   || sizeof(int)!=4 || sizeof(double)!=8
 #ifndef SQLITE_OMIT_PROGRESS_CALLBACK
    || db->xProgress
 #endif
@@ -337,91 +671,111 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
    || sqlite3BtreeTxnState(db->aDb[0].pBt)!=SQLITE_TXN_READ
   ) return SQLITE_OK;
   memset(&q,0,sizeof(q));
-  if( !columnMatch(v,r,&q) ) return SQLITE_OK;
-  out = &v->aMem[v->aOp[r->p2].p1];
-  if( (out->flags & MEM_Null)==0 ) return SQLITE_OK;
+  if( r->p4type==P4_INTARRAY && r->p3 ){
+    q.iX = r->p4.ai[1];
+    q.iY = r->p4.ai[2];
+    q.bSum = r->p4.ai[3];
+    q.iMod = r->p4.ai[4];
+    q.flags = COLUMN_GROUP;
+    q.bEq = 1;
+    sqlite3BeginBenignMalloc();
+    q.pGroup = sqlite3MallocZero(sizeof(ColumnGroups));
+    sqlite3EndBenignMalloc();
+    if( !q.pGroup ) return SQLITE_OK;
+    q.pGroup->iMin = INT_MAX;
+    q.pGroup->iMax = INT_MIN;
+  }else{
+    if( !columnMatch(v,r,&q) ) return SQLITE_OK;
+    out = &v->aMem[v->aOp[r->p2].p1];
+    if( (out->flags & MEM_Null)==0 ) return SQLITE_OK;
+  }
 
-  kernel = columnKernel(db);
-  if( !db->colScan.nBatch ) db->colScan.nBatch = columnBatchSize();
-  nBatch = db->colScan.nBatch;
-  sz = offsetof(ColumnBlock,a) + 2*nBatch*sizeof(int);
-  if( retain && db->colScan.iRoot==pCur->pgnoRoot
-   && db->colScan.iX==q.iX && db->colScan.iY==q.iY
-  ){
-    /* A matching key without any blocks denotes an unsupported encoding.
-    ** Do not repeat a failed speculative scan on this snapshot. */
-    if( db->colScan.pList==0 ) return SQLITE_OK;
-    for(b=db->colScan.pList; b; b=b->pNext){
-      if( AtomicLoad(&db->u1.isInterrupted) ) return SQLITE_INTERRUPT;
-      kernel(&q,b->a,b->a+nBatch,b->nPair);
+  columnKernel(db,&q);
+  if( !db->colScan.nInt ) db->colScan.nInt = columnBatchSize();
+  nBatch = db->colScan.nInt;
+  if( q.flags & COLUMN_REAL ) nBatch /= 2;
+  db->colScan.nBatch = nBatch;
+  sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
+  hit = retain ? columnFind(db,pCur->pgnoRoot,&q) : 0;
+  if( hit ){
+    if( !hit->pList ){
+      sqlite3_free(q.pGroup);
+      return SQLITE_OK;
+    }
+    for(b=hit->pList; b; b=b->pNext){
+      if( AtomicLoad(&db->u1.isInterrupted) ){
+        rc = SQLITE_INTERRUPT;
+        goto scan_failed;
+      }
+      if( !columnReduce(&q,b,nBatch) ) goto scan_failed;
       nRow += b->nRow;
     }
     db->colScan.nHit++;
   }else{
-    sqlite3ColumnScanClear(db);
     rc = sqlite3BtreeFirst(c,&empty);
-    if( rc!=SQLITE_OK || empty ) return rc;
+    if( rc!=SQLITE_OK || empty ){
+      sqlite3_free(q.pGroup);
+      return rc;
+    }
     do{
       if( AtomicLoad(&db->u1.isInterrupted) ){
         rc = SQLITE_INTERRUPT;
         goto scan_failed;
       }
-
-      /* Once the budget is exhausted, finish with one scratch block.
-      ** No incomplete projection is eligible for a later cache hit. */
+      /* If this projection alone is too large, finish in scratch space.
+      ** Retained blocks must stay in forward order for REAL sums. */
       if( nByte>(int)SQLITE_COLUMN_SCAN_LIMIT-sz ) retain = 0;
       if( !retain && pList ){
         b = pList;
         columnFree(b->pNext);
         b->pNext = 0;
       }else{
+        if( retain ) columnMakeRoom(db,nByte+sz,0);
         sqlite3BeginBenignMalloc();
         b = sqlite3Malloc(sz);
         sqlite3EndBenignMalloc();
         if( b==0 ) goto scan_failed;
-        b->pNext = pList;
-        pList = b;
+        *ppNext = b;
+        ppNext = &b->pNext;
+        b->pNext = 0;
         nByte += sz;
       }
-      b->nPair = 0;
-      b->nRow = 0;
+      b->nPair = b->nRow = 0;
+      b->iMin = INT_MAX;
+      b->iMax = INT_MIN;
       do{
-        if( !columnDecode(c,&q,b,nBatch) ){
-          if( !db->autoCommit ){
-            db->colScan.iRoot = pCur->pgnoRoot;
-            db->colScan.iX = q.iX;
-            db->colScan.iY = q.iY;
-          }
-          goto scan_failed;
-        }
+        if( !columnDecode(c,&q,b,nBatch) ) goto unsupported;
         b->nRow++;
         rc = sqlite3BtreeNext(c,0);
       }while( rc==SQLITE_OK && b->nRow<nBatch );
       if( rc!=SQLITE_OK && rc!=SQLITE_DONE ) goto scan_failed;
 
-      /* At most INT_MAX signed 32-bit addends cannot overflow i64,
-      ** regardless of traversal or reduction order. */
-      if( nRow>INT_MAX-b->nRow ){
-        rc = SQLITE_OK;
-        goto scan_failed;
+      /* At most INT_MAX signed 32-bit addends cannot overflow i64. */
+      if( nRow>INT_MAX-b->nRow || !columnReduce(&q,b,nBatch) ){
+        goto unsupported;
       }
       nRow += b->nRow;
-      kernel(&q,b->a,b->a+nBatch,b->nPair);
     }while( rc!=SQLITE_DONE );
     if( retain ){
-      db->colScan.pList = pList;
-      db->colScan.iRoot = pCur->pgnoRoot;
-      db->colScan.iX = q.iX;
-      db->colScan.iY = q.iY;
-      db->colScan.nByte = nByte;
+      columnSave(db,pCur->pgnoRoot,&q,pList,nByte);
       db->colScan.nBuild++;
     }else{
       columnFree(pList);
       db->colScan.nStream++;
     }
   }
-  if( !q.bSum || q.nMatch ){
-    sqlite3VdbeMemSetInt64(out,q.bSum ? q.iSum : q.nMatch);
+  if( q.flags & COLUMN_REAL ) db->colScan.nReal++;
+  if( q.pGroup ){
+    pCur->pGroups = q.pGroup;
+    db->colScan.nGroup++;
+  }else if( !q.bSum ){
+    sqlite3VdbeMemSetInt64(out,q.nMatch);
+  }else if( q.nMatch ){
+    if( q.flags & COLUMN_REAL_Y ){
+      sqlite3VdbeMemSetDouble(out,sqlite3ColumnRealValue(&q.real));
+    }else{
+      sqlite3VdbeMemSetInt64(out,q.iSum);
+    }
   }
   pCur->nullRow = 1;
   pCur->cacheStatus = CACHE_STALE;
@@ -431,7 +785,11 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
 #endif
   return SQLITE_DONE;
 
+unsupported:
+  rc = SQLITE_OK;
+  if( retain ) columnSave(db,pCur->pgnoRoot,&q,0,0);
 scan_failed:
+  sqlite3_free(q.pGroup);
   columnFree(pList);
   if( rc==SQLITE_OK ) db->colScan.nFallback++;
   return rc;

@@ -9097,6 +9097,9 @@ int sqlite3Select(
       ExprList *pDistinct = 0;
       u16 distFlag = 0;
       int eDist = WHERE_DISTINCT_NOOP;
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+      int iRewind;        /* Candidate full scan for packed GROUP BY */
+#endif
 
       if( pAggInfo->nFunc==1
        && pAggInfo->aFunc[0].iDistinct>=0
@@ -9160,6 +9163,9 @@ int sqlite3Select(
       }
       assignAggregateRegisters(pParse, pAggInfo);
       eDist = sqlite3WhereIsDistinct(pWInfo);
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+      iRewind = sqlite3VdbeCurrentAddr(v) - 1;
+#endif
       TREETRACE(0x2,pParse,p,("WhereBegin returns\n"));
       if( sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr ){
         /* The optimizer is able to deliver rows in group by order so
@@ -9378,6 +9384,14 @@ int sqlite3Select(
       VdbeComment((v, "indicate accumulator %d empty", p->selId));
       sqlite3VdbeAddOp1(v, OP_Return, regReset);
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+      if( (db->flags & SQLITE_ColumnScan)!=0 && groupBySort
+       && pDest->eDest==SRT_Output && !sSort.pOrderBy
+       && !sDistinct.isTnct && !pHaving && !pWhere && !pParse->nErr
+      ){
+        sqlite3ColumnGroupPlan(pParse,p,pAggInfo,iRewind,addrEnd);
+      }
+#endif
       if( distFlag!=0 && eDist!=WHERE_DISTINCT_NOOP ){
         struct AggInfo_func *pF = &pAggInfo->aFunc[0];
         fixDistinctOpenEph(pParse, eDist, pF->iDistinct, pF->iDistAddr);

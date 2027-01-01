@@ -1181,11 +1181,13 @@ void sqlite3Pragma(
 #ifndef SQLITE_OMIT_FLAG_PRAGMAS
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
-    pParse->nMem = 7;
-    sqlite3VdbeMultiLoad(v, 1, "iiiiiis",
+    pParse->nMem = 11;
+    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
         (int)db->colScan.nStream, (int)db->colScan.nFallback,
-        db->colScan.nByte, db->colScan.nBatch, db->colScan.zKernel);
+        db->colScan.nByte, db->colScan.nBatch, db->colScan.zKernel,
+        db->colScan.nEntry, (int)db->colScan.nEvict,
+        (int)db->colScan.nGroup, (int)db->colScan.nReal);
     break;
   }
 #endif
@@ -1210,7 +1212,9 @@ void sqlite3Pragma(
       }else{
         db->flags &= ~mask;
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-        if( mask==SQLITE_ColumnScan ) sqlite3ColumnScanClear(db);
+        if( mask & (SQLITE_ColumnScan|SQLITE_ColumnReuse) ){
+          sqlite3ColumnScanClear(db);
+        }
 #endif
         if( mask==SQLITE_DeferFKs ){
           db->nDeferredImmCons = 0;

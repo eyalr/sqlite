@@ -1749,13 +1749,22 @@ struct sqlite3 {
   i64 szMmap;                   /* Default mmap_size setting */
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   struct {
-    struct ColumnBlock *pList;  /* One projection of the main read snapshot */
-    Pgno iRoot;                 /* Root page of the cached table */
-    int iX, iY;                 /* Physical column numbers */
-    int nByte;                  /* Bytes of retained blocks */
-    int nBatch;                 /* Number of rows per block */
+    struct ColumnProjection {
+      struct ColumnBlock *pList; /* NULL for an unsupported projection */
+      Pgno iRoot;                /* Root page in the main database */
+      int iX, iY;                /* Physical column numbers */
+      int flags;                 /* Affinities and grouping mode */
+      int iMod;                  /* Optional divisor of the grouping key */
+      int nByte;                 /* Bytes used by this projection */
+    } a[4];                      /* Most recently used entry first */
+    u32 iVersion;                /* Pager version of this snapshot */
+    int nEntry;                  /* Number of occupied slots */
+    int nByte;                   /* Total bytes of retained blocks */
+    int nInt;                    /* L1 target for two integer vectors */
+    int nBatch;                  /* Rows per block in the last scan */
     const char *zKernel;        /* Last kernel selected */
     u32 nBuild, nHit, nStream, nFallback;
+    u32 nEvict, nGroup, nReal;
   } colScan;
 #endif
   u32 nSchemaLock;              /* Do not reset the schema when non-zero */
@@ -1967,7 +1976,8 @@ struct sqlite3 {
 #define SQLITE_AttachWrite    HI(0x00020) /* ATTACH allowed to open for write */
 #define SQLITE_Comments       HI(0x00040) /* Enable SQL comments */
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-# define SQLITE_ColumnScan    HI(0x00080) /* Try packed integer aggregates */
+# define SQLITE_ColumnScan    HI(0x00080) /* Try packed aggregates */
+# define SQLITE_ColumnReuse   HI(0x00100) /* Keep unchanged projections */
 void sqlite3ColumnScanClear(sqlite3*);
 #endif
 
@@ -6175,6 +6185,26 @@ sqlite3_uint64 sqlite3Hwtime(void);
 # define IS_STMT_SCANSTATUS(db) (db->flags & SQLITE_StmtScanStatus)
 #else
 # define IS_STMT_SCANSTATUS(db) 0
+#endif
+
+/*
+** An instance of the following structure holds the context of a
+** sum() or avg() aggregate computation.
+*/
+typedef struct SumCtx SumCtx;
+struct SumCtx {
+  double rSum;      /* Running sum as as a double */
+  double rErr;      /* Error term for Kahan-Babushka-Neumaier summation */
+  i64 iLo;          /* Sum of integer inputs is iHi*2^64 + iLo */
+  i64 iHi;          /* Net number of times iLo has overflowed */
+  i64 nAll;         /* Number of elements summed */
+  i64 nNonInt;      /* Number of non-integer values in the sum */
+};
+
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+void sqlite3ColumnRealStep(SumCtx*,double);
+double sqlite3ColumnRealValue(SumCtx*);
+void sqlite3ColumnGroupPlan(Parse*,Select*,AggInfo*,int,int);
 #endif
 
 #endif /* SQLITEINT_H */

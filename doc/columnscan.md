@@ -1,114 +1,141 @@
 # Optional column scans
 
-Build the library or the CLI with `-DSQLITE_ENABLE_COLUMN_SCAN`. The
-feature is experimental and off by default on every connection. Existing
-database files, SQL statements and sqlite3_prepare/step/reset calls work
-unchanged. There are no shadow tables or file-format changes.
+Build with `-DSQLITE_ENABLE_COLUMN_SCAN`. The feature is experimental and
+off by default on every connection. There are no changes to the SQLite
+file format, SQL grammar, or prepare/step/reset interfaces. The arrays
+live in private memory. SQLite still opens a read transaction, chooses
+the query plan, and reads ordinary B-tree records.
 
 ```sql
 SELECT sqlite_compileoption_used('ENABLE_COLUMN_SCAN');
 PRAGMA column_scan = ON;
-PRAGMA column_scan;                  -- 1 when enabled
+PRAGMA column_scan;                    -- expect one row containing 1
 BEGIN;
 SELECT sum(y) FROM t WHERE x < 100;
 SELECT sum(y) FROM t WHERE x < 200;
+SELECT sum(r) FROM t WHERE x < 200;    -- r has REAL affinity
+SELECT x%16, sum(y) FROM t GROUP BY 1 ORDER BY 1;
 PRAGMA column_scan_stats;
 COMMIT;
+PRAGMA column_scan_reuse = ON;         -- optional across transactions
+SELECT count(*) FROM t WHERE x > 20;
+SELECT count(*) FROM t WHERE x > 30;
+PRAGMA column_scan_reuse = OFF;        -- also drops retained arrays
 PRAGMA column_scan = OFF;
 ```
 
-Unknown pragmas are silently ignored by SQLite. Verify that the query
-form of `PRAGMA column_scan` returns a row containing 1. Compile-option
-diagnostics are unavailable in builds that omit them.
+SQLite silently ignores unknown pragmas. Verify the result of the query
+form before relying on this mode. Compile-option diagnostics are absent
+in some builds.
 
-## When it runs
+## Eligible queries
 
-The planner selects an ordinary plan. At Rewind, the VDBE checks for a
-single forward rowid-table scan on the main database, ending in one
-built-in SUM(column), COUNT(column) or filtered COUNT(*). A filter may
-compare a column to an integer literal or bound integer using =, !=, <,
-<=, > or >=. The implementation checks the generated instructions and
-registers. Equivalent SQL can generate different bytecode and take the
-ordinary path. EXPLAIN QUERY PLAN continues to show the planner's choice.
-Unfiltered COUNT(*) retains its existing optimization.
+The planner must choose a forward full scan of one ordinary rowid table
+in the main database. Index plans, joins, writes, shared caches, progress
+handlers and nested execution stay on the ordinary path. Debug SQLite
+marks persistent databases as shareable. Use a private in-memory database
+to exercise the optimization in those builds.
 
-Index scans, joins, GROUP BY, application aggregates, writes, shared
-caches, progress handlers and more complex expressions use the existing
-interpreter. Debug builds of SQLite mark file databases as shareable.
-Use a private in-memory database when testing this path in debug builds.
+* The VDBE recognizes simple built-in SUM(column), COUNT(column) and
+  filtered COUNT(*) loops. A filter can compare a column to a literal or
+  bound parameter with =, !=, <, <=, > or >=. Pure integer projections
+  accept signed 32-bit integer bounds with a few boundary cases left to
+  SQLite. Projections with a REAL input also accept REAL bounds and
+  integers through magnitude 2^53. Unfiltered COUNT(*) keeps its existing
+  optimization. Expressions can compile to different bytecode and miss
+  the fast path.
+* For grouped queries, the compiler can add an alternative output loop for
+  `SELECT k, sum(y) FROM t GROUP BY k` or the corresponding COUNT(*).
+  The key can be an integer column or its remainder modulo a positive
+  integer literal up to 32. The output is ascending. Matching ORDER BY
+  and positional GROUP BY are supported. Keys must span at most 32
+  consecutive integer values. Gaps are allowed. The implementation
+  compares a cache-sized block against each candidate key and reduces
+  matching values. The ordinary sorter handles NULL inputs, wider ranges,
+  filters, HAVING, LIMIT, DISTINCT, descending order and complex expressions.
+  Each active cursor owns its small result until reset or finalization.
+* Numeric scans omit pairs with NULL in either input. Filtered COUNT(*)
+  requires only the filter column. Inputs must be signed integers encoded
+  in at most four bytes, or numeric records read with REAL affinity.
+  REAL columns may use SQLite's compact integer storage. Integer sums
+  widen to 64 bits. The INT_MAX input-row limit prevents integer overflow.
+  REAL filters use vector comparisons where available. Each selected
+  double goes to SQLite's compensated SUM code in original row order.
+  An unfiltered REAL sum uses a scalar reduction. Empty sums return NULL.
 
 Only local records with single-byte header length and single-byte serial
-types through the last requested column qualify. Projected values must
-be NULL or integers encoded in at most four bytes. Missing fields,
-overflow payloads and unsupported encodings cause a rewind and execution
-of the original bytecode. Any partial result is discarded. An unsupported
-projection is remembered for the current read snapshot until the cache
-is cleared or replaced. A first scan that falls back late can be slower
-than a regular scan. I/O errors and interrupts propagate.
-
-The packed representation omits rows with a NULL in either input. For
-filtered COUNT(*) only the filter column is required. All values are
-sign-extended before summation. The row count is limited to INT_MAX so
-an exact signed 64-bit sum is guaranteed in any order. Larger inputs use
-the normal aggregate. SUM over no matching pairs returns NULL.
+types through the last required column qualify. Missing fields, overflow
+payloads and unsupported encodings restart the interpreter on the original
+records. A failed projection can occupy a cache slot with no blocks to
+avoid repeating a late fallback. No partial result is published. Errors
+from B-tree operations and interrupts propagate.
 
 ## Memory and lifetime
 
-Autocommit execution reuses one scratch block. An explicit read
-transaction can retain one projection keyed by table root page and
-physical input columns. Values are copied from the B-tree into ordinary
-SQLite allocations. No pointer into a page outlives a cursor movement.
-Changing the comparison or bound can reuse the projection. Switching
-to different eligible columns or a different table replaces it.
+In the default mode, autocommit uses one scratch block. An explicit
+read transaction can retain up to four projections, keyed by table root
+page, physical columns, affinities and grouping transformation. Different
+bounds and comparisons can reuse the same arrays. The least recently used
+entry is evicted when slots or bytes run out.
 
-The default retention limit is 64 MiB per connection in addition to the
-ordinary page cache. Override it in bytes with the compile-time setting
-`SQLITE_COLUMN_SCAN_LIMIT` (0 to 2147483647). Once the limit is reached
-the scan finishes using one scratch block. A zero limit always streams.
-The limit counts requested block bytes, excluding allocator overhead.
-An optional allocation failure abandons the fast path.
+The shared limit for these projections on one connection is 64 MiB in
+addition to the pager cache. Override it with `SQLITE_COLUMN_SCAN_LIMIT`
+in bytes (0 to 2147483647). It counts requested block bytes, excluding
+allocator overhead, cursor results and scratch space. An oversized scan
+can evict other entries while building, then finishes in a scratch block
+without retaining a partial result. A zero limit always streams. An
+optional allocation failure abandons the fast path.
 
-Commit, rollback, a write upgrade on main, disabling the pragma and
-sqlite3_db_release_memory() discard cached data. Cross-transaction reuse
-is deliberately excluded. Keeping a WAL read transaction open can delay
-checkpoint progress. Use a natural group of reads with a short lifetime.
+By default, COMMIT and ROLLBACK end reuse. The separate, connection-local
+`PRAGMA column_scan_reuse=ON` also retains projections between read
+transactions and in autocommit. No page references, locks or snapshots
+are kept for this purpose. On opening the next main B-tree transaction,
+SQLite has acquired its normal locks and checked the file header or WAL
+snapshot. A change to the pager data version invalidates the projections.
+A reader already in a WAL transaction continues to see its own snapshot.
+This relies on SQLite's normal cache coherency checks.
 
-On Linux, the target size of both arrays together is half the reported
-L1 data cache, rounded down to a multiple of 16 rows. With no usable
-cache hint, the default is 2048 rows. Supported GCC/Clang x86-64 builds
-dispatch at runtime to AVX-512F, AVX2 or portable C. Other targets use
-portable C. Build with `SQLITE_COLUMN_SCAN_SCALAR` to omit both explicit
-SIMD kernels, or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit the 512-bit one.
-Neither option changes normal compiler auto-vectorization.
+A write transaction on main, replacing or closing the main B-tree,
+disabling either pragma, `PRAGMA shrink_memory` or
+`sqlite3_db_release_memory()` discards all entries. A local rollback
+does not restore them.
 
-## Observability
+## Hardware and counters
 
-Prepare a fresh `PRAGMA column_scan_stats` to take a snapshot. The
-first four columns are cumulative counters on this connection. The
-last three describe retained memory and the most recently selected
-batch size and kernel.
+On Linux, both input arrays together target half the reported L1 data
+cache. Without a usable hint the defaults are 2048 integer pairs or
+1024 double pairs. An integer paired with a REAL is exact in a double.
+GCC and Clang x86-64 builds select AVX-512F, AVX2 or portable C at runtime.
+Other targets use portable C. Define `SQLITE_COLUMN_SCAN_SCALAR` to omit
+both explicit SIMD kernels or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit just
+the 512-bit kernels. Compiler auto-vectorization is independent.
+
+Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 
 | Column | Meaning |
 | --- | --- |
 | builds | Complete projections retained |
-| hits | Queries that reused a retained projection |
-| streams | Scans completed using scratch space only |
-| fallbacks | Speculative scans abandoned for ordinary execution |
+| hits | Queries that reused retained blocks |
+| streams | Scans completed without retaining blocks |
+| fallbacks | Speculative attempts abandoned for ordinary execution |
 | bytes | Currently retained block bytes |
-| batch_rows | Target input rows per block |
-| kernel | scalar, avx2 or avx512f |
+| batch_rows | Target input rows per block in the latest attempt |
+| kernel | Last selected kernel, scalar, avx2 or avx512f |
+| entries | Occupied slots, including negative entries |
+| evictions | Entries displaced by slot or byte pressure |
+| grouped | Successful grouped scans |
+| real_scans | Successful scans with a REAL input |
 
-A query that never starts a speculative scan leaves the counters
-unchanged. FULLSCAN_STEP still counts logical steps. VM_STEP counts
-executed opcodes and therefore falls on successful packed scans.
+FULLSCAN_STEP counts logical steps. VM_STEP counts executed opcodes.
+EXPLAIN QUERY PLAN describes the ordinary plan, including a possible
+sorter. Use the counters to check which path actually ran.
 
 ## Reproduction
 
-From separate out-of-tree build directories for the original and
-modified source, run configure and `make sqlite3.c`. The following
-example assumes those directories are named stock and modified. Run
-it from a fresh directory containing them and point TOP at the
-modified source tree.
+Run configure and `make sqlite3.c` in separate out-of-tree build
+directories for the original and modified sources. From a fresh parent
+directory with those builds named stock and modified, point TOP at the
+modified source tree and run the following.
 
 ```sh
 cc -O3 -DNDEBUG -Istock "$TOP/tool/columnscanbench.c" stock/sqlite3.c \
@@ -122,15 +149,17 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench sample.db on 7 > on.csv
 ```
 
-Use a disposable file. The harness creates it once, then runs the same
-prepared SQL and bindings in each build. The update workload rolls back.
-Compare checksums for each workload and trial. Each timing covers the
-number of calls in that row. The ten-scan case includes BEGIN and COMMIT,
-the first cache fill and nine reuses. The first case times the first
-query in a fresh transaction. Warm cases prime one execution outside
-the timer. The benchmark is designed for a warm pager and excludes
-database creation, SQL preparation and durable commit latency.
+Use a new disposable database. The harness uses identical prepared SQL,
+bindings and input data across builds. Compare checksums including REAL
+bits, types and group order. Timings include all calls in each row. The
+ten-scan and alternating series include initial fills. Warm cases prime
+outside the timer. The reuse series enables cross-transaction reuse before
+timing and clears it afterwards. The update workload rolls back.
+The benchmark uses a warm pager and excludes database creation, initial
+SQL preparation and durable commit latency. Pass a final argument of
+`short` for the original four scan cases or `extra` for the eleven
+cases comparing projection reuse, grouped and REAL workloads.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
-configured build directory, then run
-`./testfixture "$TOP/test/columnscan.test"` to exercise this feature.
+configured build directory and use
+`./testfixture "$TOP/test/columnscan.test"` to test the enabled path.

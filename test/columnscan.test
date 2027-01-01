@@ -7,7 +7,7 @@
 #    May you share freely, never taking more than you give.
 #
 #***********************************************************************
-# Exercise the optional packed integer scan and its read snapshot.
+# Exercise the optional packed column scan and its read snapshot.
 
 set testdir [file dirname $argv0]
 source $testdir/tester.tcl
@@ -179,12 +179,139 @@ ifcapable progress {
   } {1 interrupted}
 }
 
+# Retain four projections, touch the oldest before inserting a fifth,
+# and check that the least recently used entry was evicted.
+do_execsql_test 4.4 {
+  PRAGMA column_scan_reuse;
+  CREATE TABLE m(a,b,c,d,e);
+  INSERT INTO m VALUES(1,2,3,4,5),(6,7,8,9,10);
+  PRAGMA column_scan_reuse=ON;
+  SELECT sum(a) FROM m;
+  SELECT sum(b) FROM m;
+  SELECT sum(c) FROM m;
+  SELECT sum(d) FROM m;
+} {0 7 9 11 13}
+do_test 4.5 {lindex [colstats] 7} 4
+set before [colstats]
+do_execsql_test 4.6 {
+  BEGIN;
+  SELECT sum(a) FROM m;
+  COMMIT;
+  SELECT sum(e) FROM m;
+  SELECT sum(a) FROM m;
+  SELECT sum(b) FROM m;
+} {7 15 7 9}
+do_test 4.7 {
+  set after [colstats]
+  foreach i {0 1 8} {
+    lappend delta [expr {[lindex $after $i]-[lindex $before $i]}]
+  }
+  set delta
+} {2 2 2}
+do_execsql_test 4.8 {
+  UPDATE m SET a=10 WHERE a=1;
+  SELECT sum(a) FROM m;
+  PRAGMA column_scan_reuse=OFF;
+} 16
+do_test 4.9 {lrange [colstats] 7 7} 0
+
+# Check both compact integer encodings and ordinary floating-point values
+# in REAL columns. Rounding must be identical on cache fills and hits.
+ifcapable floatingpoint {
+  do_execsql_test 4.10 {
+    CREATE TABLE fp(i INTEGER, x REAL, y REAL);
+    INSERT INTO fp VALUES(1,1.5,1e30),(2,0,1),(3,-1.0,-1e30),
+                         (4,3.0,0.125),(5,NULL,4.5),(6,1.5,NULL);
+    BEGIN;
+    SELECT sum(y) FROM fp WHERE x<4;
+    SELECT sum(y) FROM fp WHERE x>=0;
+    SELECT sum(y) FROM fp WHERE x<=0;
+    SELECT sum(y) FROM fp WHERE x>4;
+    SELECT sum(y) FROM fp WHERE x=3.0;
+    SELECT sum(i) FROM fp WHERE x!=1.5;
+    SELECT count(*) FROM fp WHERE x!=1.5;
+    SELECT sum(y) FROM fp WHERE i>3;
+    SELECT sum(y) FROM fp;
+    END;
+  } {1.125 1e+30 -1e+30 {} 0.125 9 3 4.625 5.625}
+  do_test 4.11 {expr {[lindex [colstats] 10]>=9}} 1
+  do_execsql_test 4.12 {
+    INSERT INTO fp SELECT id, x/17.0, y/37.0 FROM a;
+    BEGIN;
+  }
+  set n 0
+  foreach op {< > <= >= = !=} {
+    foreach agg {sum(y) sum(i) count(*) count(y)} {
+      incr n
+      do_test 4.13.$n {
+        set sql "SELECT $agg FROM fp WHERE x $op :bound"
+        set results {}
+        foreach mode {OFF ON} {
+          db eval "PRAGMA column_scan=$mode"
+          set values {}
+          foreach bound {1.5 0 -2.0 0.00003 9007199254740993 -1.5} {
+            lappend values [db eval $sql]
+          }
+          lappend results $values
+        }
+        expr {[lindex $results 0] eq [lindex $results 1]}
+      } 1
+    }
+  }
+  do_execsql_test 4.14 {COMMIT}
+}
+
+# A small signed integer range fits even when it crosses zero. Both
+# output order and the distinction between a missing and a zero sum matter.
+set ng [lindex [colstats] 9]
+do_execsql_test 4.15 {
+  CREATE TABLE g(k INT,v INT);
+  INSERT INTO g VALUES(-2,1),(2,8),(-2,-1),(7,10),(7,20),(0,-5);
+  BEGIN;
+  SELECT k,sum(v) FROM g GROUP BY k;
+  SELECT k,sum(v) FROM g GROUP BY 1 ORDER BY 1;
+  SELECT k,count(*) FROM g GROUP BY k;
+  SELECT k%4,sum(v) FROM g GROUP BY 1 ORDER BY 1;
+  COMMIT;
+} {-2 0 0 -5 2 8 7 30 -2 0 0 -5 2 8 7 30 -2 2 0 1 2 1 7 2 -2 0 0 -5 2 8 3 30}
+do_test 4.16 {expr {[lindex [colstats] 9]==$ng+4}} 1
+do_test 4.17 {
+  set seen {}
+  db eval {SELECT k,sum(v) AS total FROM g GROUP BY k} {
+    lappend seen $k $total
+    db eval {PRAGMA column_scan=OFF}
+  }
+  db eval {PRAGMA column_scan=ON}
+  set seen
+} {-2 0 0 -5 2 8 7 30}
+set ng [lindex [colstats] 9]
+do_execsql_test 4.18 {
+  SELECT k,sum(v) FROM g GROUP BY k ORDER BY k DESC LIMIT 1;
+  SELECT k,sum(v) FROM g GROUP BY k HAVING count(*)>1;
+  SELECT k,sum(DISTINCT v) FROM g WHERE k>0 GROUP BY k;
+  SELECT k,sum(v) FILTER (WHERE v>0) FROM g GROUP BY k;
+  SELECT k+1,sum(v) FROM g GROUP BY k;
+  INSERT INTO g VALUES(0,NULL),(NULL,10),(1,NULL);
+  SELECT k,sum(v) FROM g GROUP BY k;
+} {7 30 -2 0 7 30 2 8 7 30 -2 1 0 {} 2 8 7 30 -1 0 1 -5 3 8 8 30
+   {} 10 -2 0 0 -5 1 {} 2 8 7 30}
+do_test 4.19 {lindex [colstats] 9} $ng
+do_execsql_test 4.20 {
+  DELETE FROM g;
+  INSERT INTO g VALUES(2147483647,12),(2147483616,13);
+  SELECT k,sum(v) FROM g GROUP BY k;
+  INSERT INTO g VALUES(-2147483648,-1);
+  SELECT k,sum(v) FROM g GROUP BY k;
+} {2147483616 13 2147483647 12 -2147483648 -1 2147483616 13 2147483647 12}
+do_test 4.21 {expr {[lindex [colstats] 9]==$ng+1}} 1
+
 ifcapable wal {
   do_test 5.0 {
     db close
     sqlite3 db test.db
     db eval {
       PRAGMA journal_mode=WAL;
+      PRAGMA column_scan_reuse=ON;
       PRAGMA column_scan=ON;
       CREATE TABLE t(x,y);
       INSERT INTO t VALUES(1,2), (-1,5);
@@ -196,9 +323,11 @@ ifcapable wal {
     lappend res [db eval {SELECT sum(y) FROM t NOT INDEXED WHERE x<2}]
     db eval {COMMIT}
     lappend res [db eval {SELECT sum(y) FROM t NOT INDEXED WHERE x<2}]
+    db2 eval {UPDATE t SET y=22 WHERE x=1}
+    lappend res [db eval {SELECT sum(y) FROM t NOT INDEXED WHERE x<2}]
     db2 close
     set res
-  } {7 7 37}
+  } {7 7 37 27}
 }
 
 do_test 6.0 {
