@@ -134,9 +134,19 @@ also works. Only the inputs are cached. Each query evaluates the predicate
 and aggregate again.
 
 Each vector is keyed by table root, physical column number and numeric
-representation. Every block covers the same number of input rows, except
-for the final block. Integers take four bytes, REALs eight. Keeping a bit
-for every NULL preserves row positions even when the other input changes.
+representation. Blocks from different columns cover the same input rows.
+The last block allocates value space only for its actual rows. A block
+with NULLs begins with a bitmap. A dense block omits it. Values retain
+their original row positions even when the other input changes.
+
+Each shared integer block uses two bytes per row if every value fits in
+[-32768,32767], otherwise four. A single outlier widens just its own
+block. The two operands may have different widths. REAL values always
+use eight bytes. Integer SIMD filters sign-extend narrow inputs in
+registers before comparing or summing. Portable C and SIMD tail loops
+read the same signed values. The fixed-pair layout and derived compact
+copies retain their original widths.
+
 A shared scan combines the two NULL masks before reduction. SIMD kernels
 mask out inactive lanes and the portable path tests the same bits. Mixed
 integer and REAL projections widen one input in reusable scratch space.
@@ -228,8 +238,10 @@ the estimate and sampling steps entirely.
    exception can still require the ordinary scan as well.
 3. Estimate the number of blocks using the packed width and batch size.
    With shared storage, reserve existing input bytes and estimate only
-   the additional columns and slots. If the complete set of inputs for
-   one query exceeds the byte budget, stream it from the start. If a
+   the additional columns and slots. Estimate dense two-byte integer
+   blocks and eight-byte REAL blocks. Check the actual width, bitmap
+   and row count before allocating each retained block. If the estimate
+   exceeds the byte budget, stream from the start. If a
    new projection would evict an existing one, stream on the
    first request and permit admission on a repeat. The connection keeps
    a single pending key. Hits do not replace it. A different deferred
@@ -285,11 +297,22 @@ addition to the pager cache. Override it with `SQLITE_COLUMN_SCAN_LIMIT`
 in bytes (0 to 2147483647). It counts requested block bytes, excluding
 allocator overhead, cursor results and scratch space. An oversized scan
 can evict other entries while building. It then finishes in scratch
-space without retaining a partial result. A shared fill can reuse one
-block per missing input and an optional conversion or mask buffer.
-Autocommit without reuse and adaptive plans to stream use the pair
-layout directly. A zero limit always streams. An
-optional allocation failure abandons the fast path.
+space without retaining a partial result. A shared scan reuses one
+allocation for two decode buffers and a conversion or mask buffer.
+Each has space for a header, one bitmap and a batch of doubles. If a
+stored block cannot fit or its allocation fails, release the unfinished
+lists and finish the scan in these buffers. If scratch allocation fails,
+use ordinary SQLite. Autocommit without reuse and adaptive plans to
+stream use the pair layout directly. A zero limit always streams.
+
+Size the retention budget per connection. For example, on a 64-bit
+build with a 32 KiB L1 data cache, two dense integer columns of
+1,000,003 small values use 4,046,908 retained bytes. This includes
+977 headers of 24 bytes per column. Sixteen independent readers would
+retain about 62 MiB for those columns in addition to their page caches.
+Use `PRAGMA column_scan_stats` to check actual retained bytes. For a
+pool with little repeated work, end each read transaction promptly
+and leave cross-transaction reuse disabled.
 
 By default, COMMIT and ROLLBACK end reuse. The separate, connection-local
 `PRAGMA column_scan_reuse=ON` also retains projections between read
@@ -310,8 +333,9 @@ does not restore them.
 On Linux, both input arrays together target half the reported L1 data
 cache. Without a usable hint the defaults are 2048 integer pairs or
 1024 double pairs. Shared storage uses the double batch size for all
-vectors to keep block boundaries identical, so two integer inputs use
-about a quarter of L1. An integer paired with a REAL is exact in a double.
+vectors to keep block boundaries identical. Two dense integer inputs
+occupy about one eighth to one quarter of L1, depending on width.
+An integer paired with a REAL is exact in a double.
 GCC and Clang x86-64 builds select AVX-512F, AVX2 or portable C at runtime.
 Other targets use portable C. Define `SQLITE_COLUMN_SCAN_SCALAR` to omit
 both explicit SIMD kernels or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit just

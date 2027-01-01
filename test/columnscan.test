@@ -740,4 +740,74 @@ foreach pagesize {512 65536} {
     PRAGMA integrity_check;
   } ok
 }
+# Exercise signed width boundaries on both sides of SIMD comparisons.
+# Place one wider value in the middle block and leave a short final block.
+db close
+sqlite3 db :memory:
+do_execsql_test 13.0 {
+  PRAGMA column_scan=ON;
+  PRAGMA column_scan_shared=ON;
+  CREATE TABLE widths(x,y,w,m,r REAL);
+  INSERT INTO widths VALUES(1,2,3,4,5);
+  BEGIN;
+  SELECT sum(x) FROM widths;
+} 1
+set n [lindex [colstats] 5]
+do_test 13.1 {
+  db eval {
+    COMMIT;
+    DELETE FROM widths;
+    WITH RECURSIVE t(i) AS (
+      VALUES(1) UNION ALL SELECT i+1 FROM t WHERE i<2*$n+17
+    )
+    INSERT INTO widths SELECT
+      CASE i%2 WHEN 1 THEN -32768 ELSE 32767 END,
+      CASE i WHEN $n+7 THEN 32768 WHEN $n+8 THEN -32769 ELSE i%97 END,
+      CASE i%2 WHEN 1 THEN 2147483647 ELSE -2147483648 END,
+      CASE WHEN i%7 THEN i%19 END, i/7.0 FROM t;
+    BEGIN;
+  }
+  db one {SELECT sum(x) FROM widths}
+} [expr {-$n-8-32768}]
+do_test 13.2 {
+  set narrow [lindex [colstats] 4]
+  db eval {SELECT sum(y) FROM widths}
+  set mixed [expr {[lindex [colstats] 4]-$narrow}]
+  db eval {SELECT sum(w) FROM widths}
+  set wide [expr {[lindex [colstats] 4]-$narrow-$mixed}]
+  expr {$mixed-$narrow==2*$n && $wide-$narrow==2*(2*$n+17)}
+} 1
+do_test 13.3 {
+  set before [lindex [colstats] 4]
+  db eval {SELECT sum(m) FROM widths}
+  expr {[lindex [colstats] 4]-$before>$narrow}
+} 1
+set i 0
+foreach q {
+  {sum(x) FROM widths WHERE y>=-32768}
+  {sum(y) FROM widths WHERE x<32767}
+  {sum(w) FROM widths WHERE y<=32768}
+  {sum(y) FROM widths WHERE w>0}
+  {count(m) FROM widths WHERE y<>32767}
+  {sum(m) FROM widths WHERE x=-32768}
+  {sum(x) FROM widths WHERE m>=10}
+  {sum(y) FROM widths WHERE y>0}
+  {sum(r) FROM widths WHERE x>=0}
+  {sum(x) FROM widths WHERE r<90}
+  {y%7,sum(x) FROM widths GROUP BY 1 ORDER BY 1}
+} {
+  incr i
+  do_test 13.4.$i {
+    set sql "SELECT $q"
+    db eval {PRAGMA column_scan=OFF}
+    set expected [db eval $sql]
+    db eval {PRAGMA column_scan=ON}
+    set first [db eval $sql]
+    set second [db eval $sql]
+    list [expr {$expected eq $first && $first eq $second}] \
+         [lindex [colstats] 17]
+  } {1 hit}
+}
+do_execsql_test 13.5 {COMMIT; PRAGMA integrity_check} ok
+do_test 13.6 {lindex [colstats] 4} 0
 finish_test
