@@ -49,10 +49,10 @@ typedef void (*ColumnKernel)(ColumnQuery*, const int*, const int*, int);
 typedef u32 (*ColumnMask)(ColumnQuery*, const void*, int);
 
 /*
-** A packed pair omits NULL rows. A shared block holds one vector and
-** an optional NULL bitmap. It keeps every row in B-tree order so that
-** blocks from independent scans of the same snapshot line up exactly.
-** An all-NULL shared block needs only its header.
+** A pair holds non-NULL rows or a table of packed group totals.
+** A shared block holds one vector and an optional NULL bitmap. Keep
+** every row in B-tree order so that independent scans of the same
+** snapshot line up exactly. An all-NULL block needs only its header.
 */
 struct ColumnBlock {
   ColumnBlock *pNext;
@@ -120,7 +120,7 @@ static void *columnAlloc(int sz){
   return p;
 }
 
-/* Append pairs and shared inputs in B-tree order. */
+/* Append blocks in B-tree order. */
 static ColumnBlock *columnAppend(ColumnList *p, int sz){
   ColumnBlock *b = columnAlloc(sz);
   if( b ){
@@ -237,6 +237,7 @@ static int columnBatchSize(void){
   long sz = sysconf(_SC_LEVEL1_DCACHE_SIZE);
   if( sz>=4096 && sz<=262144 ) n = (int)sz / (4*sizeof(int));
 #endif
+  assert( n<=16384 );
   return n & ~15;
 }
 
@@ -455,6 +456,7 @@ static void columnReal(ColumnQuery *q, const void *x, const void *y, int n){
 ** may change between blocks or between the initial scan and a hit. */
 static void columnKernel(sqlite3 *db, ColumnQuery *q){
   db->colScan.zKernel = "scalar";
+  if( q->pGroup ) return;
   q->kernel = columnScalar;
 #ifdef COLUMN_SCAN_X86
   if( q->bAll && (q->flags & COLUMN_REAL) ) return;
@@ -697,21 +699,23 @@ static SQLITE_INLINE int columnRead(
   const u8 *z, int t, int real, ColumnValue *v
 ){
   int x;
-  switch( t ){
-    case 0: case 8: x = 0; break;
-    case 9: x = 1; break;
-    case 1: x = ONE_BYTE_INT(z); break;
-    case 2: x = TWO_BYTE_INT(z); break;
-    case 3: x = THREE_BYTE_INT(z); break;
-    case 4: x = FOUR_BYTE_INT(z); break;
-    default: {
-      Mem m;
-      if( !real || t>7 ) return 0;
-      sqlite3VdbeSerialGet(z,t,&m);
-      if( m.flags & MEM_Null ) return 0;
-      v->r = t==7 ? m.u.r : (double)m.u.i;
-      return 1;
-    }
+  assert( t>=0 && t<=9 );
+  if( (u32)t-1<4 ){
+    /* Read the word ending with this integer. Even the first field
+    ** follows at least two header bytes and the rowid. Discard the
+    ** leading bytes before sign extension. */
+    u32 sign = 1u<<(8*t-1);
+    u32 bits = sqlite3Get4byte(z+t-4);
+    x = (int)((bits & (sign-1)) - (bits & sign));
+  }else if( t==0 || t>=8 ){
+    x = t==9;
+  }else{
+    Mem m;
+    if( !real ) return 0;
+    sqlite3VdbeSerialGet(z,t,&m);
+    if( m.flags & MEM_Null ) return 0;
+    v->r = t==7 ? m.u.r : (double)m.u.i;
+    return 1;
   }
   if( real ) v->r = (double)x;
   else v->i = x;
@@ -723,18 +727,16 @@ static SQLITE_INLINE void columnWrite(void *a, int i, int real, ColumnValue v){
   else ((int*)a)[i] = v.i;
 }
 
-/* Preserve the position of every input row in a shared vector. */
+/* Each leaf run starts with all its rows counted as non-NULL. */
 static SQLITE_INLINE void columnPut(
-  ColumnBlock *b, int real, int nBatch, int t, ColumnValue v
+  ColumnBlock *b, int real, int nBatch, int i, int t, ColumnValue v
 ){
-  int i = b->nRow++;
-  u8 *a = (u8*)COLUMN_DATA(b) + ROUND8(nBatch/8);
+  u8 *a = COLUMN_DATA(b);
   assert( i<nBatch );
-  columnWrite(a,i,real,v);
-  if( t ){
-    b->nPair++;
-  }else{
-    ((u8*)COLUMN_DATA(b))[i/8] |= 1<<(i%8);
+  columnWrite(a+ROUND8(nBatch/8),i,real,v);
+  if( !t ){
+    b->nPair--;
+    a[i/8] |= 1<<(i%8);
   }
 }
 
@@ -765,13 +767,32 @@ static SQLITE_INLINE const u8 *columnRecord(
 }
 
 /*
+** Each group has two independent fields in one unsigned word. The low
+** 16 bits count rows. The high 48 bits sum values biased by 2^31.
+** At most 2^14 rows contribute, so neither field can overflow. Store
+** the original addend even for COUNT(*) so SUM(key) can reuse it.
+** A sample checks just the range. Check for aliases before merging.
+*/
+static SQLITE_INLINE void columnGroupAdd(
+  ColumnBlock *b, u64 *a, int mod, int key, int value
+){
+  if( mod ) key %= mod;
+  if( b->iMin>key ) b->iMin = key;
+  if( b->iMax<key ) b->iMax = key;
+  if( a ){
+    u64 biased = (u32)value ^ 0x80000000u;
+    a[(u32)key % COLUMN_NGROUP] += (biased<<16) + 1;
+  }
+}
+
+/*
 ** Locate both fields before decoding either one. All accepted header
 ** entries are single bytes. Their combined length fits in a u32, so
 ** checking the final offset bounds every earlier field as well.
 */
 static SQLITE_INLINE int columnDecode(
   const u8 *z, u32 n, ColumnQuery *q, ColumnBlock *b, int nBatch,
-  ColumnBlock *b2
+  ColumnBlock *b2, int row
 ){
   u32 local, off, hdr, first;
   int x = q->iX, y = q->iY;
@@ -805,15 +826,14 @@ static SQLITE_INLINE int columnDecode(
     return 0;
   }
   if( b2 ){
-    columnPut(b,rx,nBatch,tx,a);
-    if( x!=y ) columnPut(b2,ry,nBatch,ty,d);
+    columnPut(b,rx,nBatch,row,tx,a);
+    if( x!=y ) columnPut(b2,ry,nBatch,row,ty,d);
     return 1;
   }
   if( !tx || !ty ) return q->pGroup==0;
   if( q->pGroup ){
-    if( q->iMod ) a.i %= q->iMod;
-    if( b->iMin>a.i ) b->iMin = a.i;
-    if( b->iMax<a.i ) b->iMax = a.i;
+    columnGroupAdd(b,nBatch ? COLUMN_DATA(b) : 0,q->iMod,a.i,d.i);
+    return 1;
   }
   if( !nBatch ) return 1;
   /* Each half of a pair can hold the wider of its two inputs. */
@@ -841,14 +861,20 @@ static SQLITE_INLINE int columnLoad(
     int i;
     if( !n ) return 0;
     if( n>nBatch-b->nRow ) n = nBatch-b->nRow;
+    if( b2 ){
+      assert( (b==b2)==(q->iX==q->iY) );
+      b->nPair += n;
+      if( b2!=b ) b2->nPair += n;
+    }
     for(i=0; i<n; i++){
       u32 size;
       const u8 *z = columnRecord(&page,page.aCell+2*i,&size);
-      if( !z || !columnDecode(z,size,q,b,nBatch,b2) ) return 0;
+      if( !z || !columnDecode(z,size,q,b,nBatch,b2,b->nRow+i) ) return 0;
     }
-    if( !b2 ) b->nRow += n;
+    b->nRow += n;
     rc = sqlite3BtreeColumnNext(c,n);
   }while( rc==SQLITE_OK && b->nRow<nBatch );
+  if( b2 ) b2->nRow = b->nRow;
   *pRc = rc;
   return 1;
 }
@@ -860,7 +886,7 @@ static int columnSample(BtCursor *c, ColumnQuery *q, ColumnBlock *b){
   u32 n;
   if( !sqlite3BtreeColumnPage(c,&page) ) return 0;
   z = columnRecord(&page,page.aCell,&n);
-  return z && columnDecode(z,n,q,b,0,0);
+  return z && columnDecode(z,n,q,b,0,0,0);
 }
 
 /*
@@ -955,55 +981,32 @@ static int columnPlan(
   return SQLITE_OK;
 }
 
-/* Reduce a numeric block or a bounded set of groups. */
-static int columnRun(
-  sqlite3 *db, ColumnQuery *q, ColumnBlock *b, void *x, void *y
-){
-  if( q->pGroup ){
-    ColumnGroups *g = q->pGroup;
-    i64 k;
-    if( g->iMin>b->iMin ) g->iMin = b->iMin;
-    if( g->iMax<b->iMax ) g->iMax = b->iMax;
-    if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
-    /* With more than eight candidate keys, repeated comparisons cost
-    ** more than direct accumulation. The validated span ensures that
-    ** the low five bits uniquely identify each key. */
-    if( g->iMax-g->iMin>=8 || q->kernel==columnScalar ){
-      const int *a = x;
-      const int *v = y;
-      u32 mask = g->mask;
-      int i;
-      db->colScan.zKernel = "scalar";
-      for(i=0; i<b->nPair; i++){
-        int j = (u32)a[i] % COLUMN_NGROUP;
-        mask |= 1u<<j;
-        g->aValue[j] += q->bSum ? v[i] : 1;
-      }
-      g->mask = mask;
-      return 1;
+/* Reject a key collision anywhere in the scan before exposing a row.
+** The count distinguishes an absent group from one whose sum is zero. */
+static int columnMerge(ColumnQuery *q, ColumnBlock *b, const u64 *a){
+  ColumnGroups *g = q->pGroup;
+  int j;
+  assert( b->nRow>0 && b->nRow<=16384 );
+  if( g->iMin>b->iMin ) g->iMin = b->iMin;
+  if( g->iMax<b->iMax ) g->iMax = b->iMax;
+  if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
+  for(j=0; j<COLUMN_NGROUP; j++){
+    if( a[j] ){
+      i64 n = (u16)a[j];
+      assert( n>0 && n<=b->nRow );
+      g->mask |= 1u<<j;
+      g->aValue[j] += q->bSum ? (i64)(a[j]>>16) - (n<<31) : n;
     }
-    for(k=b->iMin; k<=b->iMax; k++){
-      int j = (u32)k % COLUMN_NGROUP;
-      q->iBound = (int)k;
-      q->nMatch = q->iSum = 0;
-      q->kernel(q,x,y,b->nPair);
-      if( q->nMatch ){
-        g->mask |= 1u<<j;
-        g->aValue[j] += q->bSum ? q->iSum : q->nMatch;
-      }
-    }
-  }else if( q->flags & COLUMN_REAL ){
-    columnReal(q,x,y,b->nPair);
-  }else{
-    q->kernel(q,x,y,b->nPair);
   }
   return 1;
 }
 
-/* The pair layout always uses half the data area for each vector. */
-static int columnPair(sqlite3 *db, ColumnQuery *q, ColumnBlock *b){
-  u8 *a = COLUMN_DATA(b);
-  return columnRun(db,q,b,a,a+db->colScan.nInt*sizeof(int));
+static void columnRun(ColumnQuery *q, void *x, void *y, int n){
+  if( q->flags & COLUMN_REAL ){
+    columnReal(q,x,y,n);
+  }else{
+    q->kernel(q,x,y,n);
+  }
 }
 
 /*
@@ -1099,70 +1102,43 @@ static int columnStore(
   return 1;
 }
 
-/* Only grouping needs full-width integer vectors. */
-static void *columnVector(
-  ColumnBlock *b, ColumnBlock *buf, int prefix, int direct
-){
-  u8 *v = (u8*)COLUMN_DATA(b) + (b->hasMask ? prefix : 0);
-  if( b->isShort && !direct ){
-    int *a = COLUMN_DATA(buf);
-    int i, n = b->nRow;
-    for(i=0; i<n; i++) a[i] = ((i16*)v)[i];
-    return a;
-  }
-  return v;
-}
-
-/* Preserve both inputs when widening, combining masks or grouping. */
+/* Read shared columns at their stored widths. The union of the NULL
+** masks, if needed, lives only until the end of the current block. */
 static int columnApply(
-  sqlite3 *db, ColumnQuery *q, ColumnBlock *x, ColumnBlock *y,
-  ColumnBlock **buf, u8 *tmp
+  ColumnQuery *q, ColumnBlock *x, ColumnBlock *y, int prefix, u8 *tmp
 ){
-  ColumnBlock b;
   int n = x->nRow;
-  int nBatch = db->colScan.nBatch;
-  int prefix = ROUND8(nBatch/8);
-  int direct = q->pGroup==0;
-  void *vx, *vy;
-  u8 *mx = x->nPair<n ? COLUMN_DATA(x) : 0;
-  u8 *my = y->nPair<n ? COLUMN_DATA(y) : 0;
+  u8 *vx = COLUMN_DATA(x);
+  u8 *vy = COLUMN_DATA(y);
+  u8 *mx = x->nPair<n ? vx : 0;
+  u8 *my = y->nPair<n ? vy : 0;
   int i;
   if( n!=y->nRow || (q->pGroup && (mx || my)) ) return 0;
   if( !x->nPair || !y->nPair ) return 1;
-  vx = columnVector(x,buf[0],prefix,direct);
-  vy = x==y ? vx : columnVector(y,buf[1],prefix,direct);
-  q->shortX = direct && x->isShort;
-  q->shortY = direct && y->isShort;
+  if( x->hasMask ) vx += prefix;
+  if( y->hasMask ) vy += prefix;
+  if( q->pGroup ){
+    ColumnBlock b;
+    u64 a[COLUMN_NGROUP] = {0};
+    b.iMin = INT_MAX;
+    b.iMax = INT_MIN;
+    b.nRow = n;
+    for(i=0; i<n; i++){
+      int k = columnInt(vx,i,x->isShort);
+      int v = columnInt(vy,i,y->isShort);
+      columnGroupAdd(&b,a,q->iMod,k,v);
+    }
+    return columnMerge(q,&b,a);
+  }
+  q->shortX = x->isShort;
+  q->shortY = y->isShort;
   q->aNull = mx ? mx : my;
   if( mx && my && mx!=my ){
-    u8 *m = tmp;
-    for(i=0; i<(n+7)/8; i++) m[i] = mx[i] | my[i];
-    q->aNull = m;
+    for(i=0; i<(n+7)/8; i++) tmp[i] = mx[i] | my[i];
+    q->aNull = tmp;
   }
-  if( q->pGroup ){
-    int *a = vx;
-    if( q->iMod ){
-      int *v = (int*)tmp;
-      int mask = q->iMod-1;
-      if( (q->iMod & mask)==0 ){
-        /* Correct the low bits for SQLite's signed remainder. */
-        for(i=0; i<n; i++){
-          int r = (u32)a[i] & mask;
-          v[i] = a[i]<0 && r ? r-q->iMod : r;
-        }
-      }else{
-        for(i=0; i<n; i++) v[i] = a[i]%q->iMod;
-      }
-      vx = a = v;
-    }
-    b.iMin = b.iMax = a[0];
-    for(i=1; i<n; i++){
-      if( a[i]<b.iMin ) b.iMin = a[i];
-      if( a[i]>b.iMax ) b.iMax = a[i];
-    }
-  }
-  b.nRow = b.nPair = n;
-  return columnRun(db,q,&b,vx,vy);
+  columnRun(q,vx,vy,n);
+  return 1;
 }
 
 /*
@@ -1186,12 +1162,12 @@ static int columnShared(
   int i, rc = SQLITE_OK;
   u8 *mem;
 
-  /* The scratch area after the decode buffers holds either normalized
-  ** group keys or the union of two NULL bitmaps. */
-  mem = columnAlloc(2*stride + (q->pGroup ? nBatch*sizeof(int) : prefix));
+  /* Only missing columns need decode buffers. The final bitmap holds
+  ** the union of two NULL masks when both are present. */
+  mem = columnAlloc(nNew*stride + prefix);
   if( !mem ) return SQLITE_OK;
   buf[0] = (ColumnBlock*)mem;
-  buf[1] = (ColumnBlock*)(mem+stride);
+  buf[1] = (ColumnBlock*)(mem + (nNew==2 ? stride : 0));
   if( nNew==1 ) columnInputKey(&load,&a[first]);
   do{
     if( AtomicLoad(&db->u1.isInterrupted) ){
@@ -1212,13 +1188,14 @@ static int columnShared(
     if( nInput==1 ) b[1] = b[0];
     if( nNew ){
       ColumnQuery *fields = nNew==1 ? &load : q;
-      if( !columnLoad(c,fields,b[first],nBatch,b[1],&rc) ) goto shared_reject;
+      ColumnBlock *other = nNew==1 ? b[first] : b[1];
+      if( !columnLoad(c,fields,b[first],nBatch,other,&rc) ) goto shared_reject;
       if( rc!=SQLITE_OK && rc!=SQLITE_DONE ) goto shared_end;
     }else if( !a[0].pRead ){
       rc = SQLITE_DONE;
     }
     if( *pnRow>INT_MAX-b[0]->nRow
-     || !columnApply(db,q,b[0],b[1],buf,mem+2*stride)
+     || !columnApply(q,b[0],b[1],prefix,mem+nNew*stride)
     ) goto shared_reject;
     *pnRow += b[0]->nRow;
     for(i=0; i<nInput && retain; i++){
@@ -1307,7 +1284,6 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     q.bSum = r->p4.ai[3];
     q.iMod = r->p4.ai[4];
     q.flags = COLUMN_GROUP;
-    q.bEq = 1;
     q.pGroup = columnAlloc(sizeof(ColumnGroups));
     if( !q.pGroup ) return SQLITE_OK;
     memset(q.pGroup,0,sizeof(ColumnGroups));
@@ -1330,7 +1306,9 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     return SQLITE_OK;
   }
   shared = retain && !hit && columnUseShared(db,pCur->pgnoRoot,&q);
-  szLoad = sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
+  sz = COLUMN_HEADER + (q.pGroup ? COLUMN_NGROUP*sizeof(u64)
+                                 : 2*db->colScan.nInt*sizeof(int));
+  szLoad = sz;
   nBatch = db->colScan.nInt;
   if( shared || (q.flags & COLUMN_REAL) ) nBatch /= 2;
   db->colScan.nBatch = nBatch;
@@ -1394,11 +1372,18 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
           b = columnAppend(&list,sz);
           if( !b ) goto scan_failed;
         }
+        if( q.pGroup ) memset(COLUMN_DATA(b),0,COLUMN_NGROUP*sizeof(u64));
         if( !columnLoad(c,&q,b,nBatch,0,&rc) ) goto unsupported;
         if( rc!=SQLITE_OK && rc!=SQLITE_DONE ) goto scan_failed;
       }
       /* At most INT_MAX signed 32-bit addends cannot overflow i64. */
-      if( nRow>INT_MAX-b->nRow || !columnPair(db,&q,b) ) goto unsupported;
+      if( nRow>INT_MAX-b->nRow ) goto unsupported;
+      if( q.pGroup ){
+        if( !columnMerge(&q,b,COLUMN_DATA(b)) ) goto unsupported;
+      }else{
+        u8 *a = COLUMN_DATA(b);
+        columnRun(&q,a,a+db->colScan.nInt*sizeof(int),b->nPair);
+      }
       nRow += b->nRow;
       b = b->pNext;
     }while( hit ? b!=0 : rc!=SQLITE_DONE );

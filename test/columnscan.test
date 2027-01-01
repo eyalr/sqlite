@@ -623,9 +623,9 @@ do_test 8.10 {
   list [lindex $st 17] [lindex $st 7] [expr {[lindex $st 4]==$base}]
 } {hit 3 1}
 
-# With a new grouping key, cache the normalized pair on the first scan.
+# With a new grouping key, cache the packed totals on the first scan.
 # A scalar query can still use the original column. Check both keys
-# when the shared inputs and the normalized pair coexist.
+# when the shared inputs and the packed totals coexist.
 do_test 8.11 {
   db eval {PRAGMA shrink_memory; SELECT sum(c) FROM t}
   set n [lindex [colstats] 21]
@@ -907,4 +907,71 @@ foreach q {
   } {1 hit}
 }
 do_execsql_test 14.5 {COMMIT; PRAGMA integrity_check} ok
+
+# The low 16 bits count rows, including when every biased addend
+# is zero. The high field can absorb a full block of INT_MAX.
+db close
+sqlite3 db :memory:
+do_execsql_test 15.0 {
+  PRAGMA column_scan=ON;
+  CREATE TABLE packed(k INT, lo INT, hi INT);
+  WITH RECURSIVE r(i) AS (
+    VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<16384
+  )
+  INSERT INTO packed SELECT 31,-2147483648,2147483647 FROM r;
+  BEGIN;
+  SELECT k,sum(lo) FROM packed GROUP BY 1;
+  SELECT k,sum(hi) FROM packed GROUP BY 1;
+} {31 -35184372088832 31 35184372072448}
+do_test 15.1 {
+  set st [colstats]
+  set n [lindex $st 5]
+  set blocks [expr {(16384+$n-1)/$n}]
+  set size [lindex $st 4]
+  list [lindex $st 7] [expr {$size>=2*256*$blocks && $size<=2*288*$blocks}]
+} {2 1}
+
+# COUNT(*) and SUM of the original key share a block, even when
+# grouping by a remainder. Exercise both orders of preparation.
+do_execsql_test 15.2 {
+  SELECT hi%8,count(*) FROM packed GROUP BY 1;
+  SELECT hi%8,sum(hi) FROM packed GROUP BY 1;
+} {7 16384 7 35184372072448}
+do_test 15.3 {lindex [colstats] 17} hit
+do_execsql_test 15.4 {
+  SELECT lo%7,sum(lo) FROM packed GROUP BY 1;
+  SELECT lo%7,count(*) FROM packed GROUP BY 1;
+} {-2 -35184372088832 -2 16384}
+do_test 15.5 {lindex [colstats] 17} hit
+do_execsql_test 15.6 {
+  COMMIT;
+  INSERT INTO packed VALUES(0,5,0),(0,-5,0);
+  SELECT k,sum(lo) FROM packed GROUP BY 1;
+} {0 0 31 -35184372088832}
+do_test 15.7 {lindex [colstats] 17} stream
+
+# The first and last keys collide in the low five bits. Nothing
+# from the speculative scan may be published, even on a cache miss.
+do_execsql_test 15.8 {
+  INSERT INTO packed VALUES(-1,17,0);
+  BEGIN;
+  SELECT k,sum(lo) FROM packed GROUP BY 1;
+} {-1 17 0 0 31 -35184372088832}
+do_test 15.9 {
+  list [lindex [colstats] 17] [lindex [colstats] 4]
+} {fallback 0}
+do_execsql_test 15.10 {
+  COMMIT;
+  DELETE FROM packed WHERE k=-1;
+  PRAGMA column_scan_shared=ON;
+  BEGIN;
+  SELECT sum(hi) FROM packed;
+  SELECT k,sum(hi) FROM packed GROUP BY 1;
+} {35184372072448 0 0 31 35184372072448}
+do_test 15.11 {lindex [colstats] 17} partial
+do_execsql_test 15.12 {
+  SELECT k%3,sum(hi) FROM packed GROUP BY 1;
+} {0 0 1 35184372072448}
+do_test 15.13 {lindex [colstats] 17} hit
+do_execsql_test 15.14 {COMMIT; PRAGMA integrity_check} ok
 finish_test

@@ -52,14 +52,9 @@ to exercise the optimization in those builds.
   The key can be an integer column or its remainder modulo a positive
   integer literal up to 32. The output is ascending. Matching ORDER BY
   and positional GROUP BY are supported. Keys must span at most 32
-  consecutive integer values. Gaps are allowed. With SIMD available and
-  a range of up to eight possible values, the kernel compares a block
-  against each candidate key. A wider range or a scalar build uses
-  one pass, adding directly to one of 32 slots. Within the validated
-  range the low five bits of a key are unique. A bitmap records which
-  slots are present even when a sum is zero. If later blocks widen the
-  range, the algorithm can switch without restarting or losing previous
-  sums. A range of more than 32 possible keys requires a full restart.
+  consecutive integer values. Gaps are allowed. Each row contributes
+  once to one of 32 slots. Check the key range across all blocks before
+  returning a result. A wider range restarts the ordinary program.
   The ordinary sorter handles NULL inputs, wider ranges,
   filters, HAVING, LIMIT, DISTINCT, descending order and complex expressions.
   Each active cursor owns its small result until reset or finalization.
@@ -92,10 +87,15 @@ For each cell, the loader checks that the offset lies beyond the pointer
 array and before any reserved bytes. It reads the payload length, skips
 the rowid varint (up to nine bytes) and verifies that the complete record
 is local and fits in the usable part of the page. The decoder locates
-both requested fields before reading them. It uses SQLite's integer
-macros for compact serial types and its regular decoder for wide integers
-and floating-point values. Admission samples use the same decoder without
-advancing the cursor.
+both requested fields before reading them. For an integer stored in
+one to four bytes, read a big-endian word ending at the last byte of
+the field. The first data byte has at least three preceding bytes in the
+cell (the rowid, header size and serial type). Mask off any prefix bytes
+and subtract the sign bit to sign-extend the value. This reads no bytes
+beyond the field. Use the regular decoder for wide integers and floating
+point. For a shared input, provisionally count the whole run as non-NULL
+and decrement once per NULL. Admission samples use the same decoder
+without advancing the cursor.
 
 Only local records with single-byte header length and single-byte serial
 types through the last required column qualify. Missing fields, overflow
@@ -147,7 +147,7 @@ Each shared integer block uses two bytes per row if every value fits in
 block. The two operands may have different widths. REAL values always
 use eight bytes. Integer SIMD filters sign-extend narrow inputs in
 registers before comparing or summing. Portable C and SIMD tail loops
-read the same signed values. Pairs always use full-width vectors.
+read the same signed values. Ungrouped pairs use full-width vectors.
 
 A shared scan combines the two NULL masks before reduction. SIMD kernels
 mask out inactive lanes and the portable path tests the same bits. Mixed
@@ -167,6 +167,40 @@ New columns stay private until the complete scan has succeeded. Interrupts,
 unsupported values, allocation failures and size limits cannot publish a
 partial column. An unsupported projection can be remembered separately
 without marking its individual inputs unusable for other projections.
+
+## Exact packed group totals
+
+A grouped block in the pair layout stores the key range and one
+64-bit word per slot. One unsigned addition updates two fields
+(SIMD within a register, or SWAR). For each signed 32-bit input v,
+add the following quantity to the slot for the low five key bits.
+
+```c
+u64 biased = (u32)v ^ 0x80000000u;
+u64 delta = (biased<<16) + 1;
+```
+
+* The low 16 bits count rows. A block holds at most 16,384 rows.
+* The high 48 bits sum v + 2^31. Even if all inputs are INT_MAX
+  and all rows land in one group, this is at most 2^46 − 2^14.
+  A count cannot carry into a sum. A sum cannot leave its field.
+* For each nonempty word, subtract count × 2^31 from the high field
+  to recover the signed block sum. A zero sum still has a positive
+  count. Merge decoded totals into the cursor's signed 64-bit result.
+  The row limit bounds the complete sum. Never add packed words from
+  different blocks together.
+* Use SQLite's signed remainder for the group key and the original
+  input for the addend. COUNT(*) reads the key once and uses it for
+  both roles. The same entry can answer SUM of that column, including
+  when the group expression is its remainder. Other addends have their
+  own cache keys.
+
+A slot can temporarily receive different keys 32 apart. Check the
+minimum and maximum key at each merge, including all previous blocks.
+If the difference reaches 32, discard the speculative result and use
+SQLite's ordinary grouping. No rows have been returned at that point.
+A shared scan uses the same arithmetic on the original column widths
+with a temporary table of 32 words. It keeps its raw inputs intact.
 
 ## Automatic layout selection
 
@@ -188,9 +222,10 @@ For scans that can retain inputs, use the following rules.
 
 * Scalar SUM and COUNT share individual columns. Changing the predicate
   or swapping two inputs can reuse them even when some rows contain NULL.
-* GROUP BY reuses a matching pair if available. On the first grouping of
-  an uncached key, build a pair during the scan. Store the normalized
-  keys, including any remainder operation, and each block's range.
+* GROUP BY reuses matching block totals when available. For a first
+  grouping of an uncached key, build those totals during the scan.
+  A hit merges them again in a fresh cursor. A block never holds a
+  complete SQL result set.
 * If the same key is already present as a raw column or a different
   grouping, use shared columns. Decode only the missing inputs. When
   both are present, the query can skip the B-tree entirely. Additional
@@ -198,17 +233,16 @@ For scans that can retain inputs, use the following rules.
 
 All entries use the same eviction and snapshot rules. A pair takes one
 slot and is keyed by table root, ordered physical columns, affinities,
-grouping mode and divisor. It stores the original aggregate values
-separately from the keys. It cannot supply a raw column to a new scalar
-query. Each query computes its own result. Repetition alone never
-triggers a layout conversion.
+grouping mode and divisor. A grouped entry contains per-block totals.
+It cannot supply a raw column to a new scalar query. Repetition alone
+never triggers a layout conversion.
 
 The order of queries matters. For example, with empty storage,
 `SELECT sum(y) FROM t WHERE x<10` followed by
 `SELECT x%8,sum(y) FROM t GROUP BY 1` can use a single scan. In the
 reverse order, the scalar query must read the table again. The pair and
-the two shared inputs can then coexist. The pair also needs more space
-than a single narrow column for a grouped COUNT. If many different
+the two shared inputs can then coexist. A group block needs just
+256 bytes beyond its header, regardless of row count. If many different
 grouping expressions use the same raw columns, disabling automatic
 selection and enabling `column_scan_shared` can save a scan. For repeated
 filters with many NULLs, fixed pairs can save work by dropping masked
@@ -264,8 +298,9 @@ Choose the widest compiled kernel supported by the current CPU. The
 initial scan decodes 32-bit integers. Later hits may have 16-bit
 inputs and NULL masks. Since V12, timings from the first scan no
 longer determine how subsequent queries run. The adaptive setting
-controls admission, sampling and streaming. Direct grouping and
-unfiltered REAL aggregates still use scalar reductions.
+controls admission, sampling and streaming. Grouping uses the same
+portable packed arithmetic on all targets. It reports scalar, as do
+unfiltered REAL aggregates.
 
 For a signed 16-bit addend, every partial sum of a block fits in a
 signed 32-bit lane. Even 16,384 copies of −32,768 sum to −536,870,912.
@@ -291,11 +326,12 @@ addition to the pager cache. Override it with `SQLITE_COLUMN_SCAN_LIMIT`
 in bytes (0 to 2147483647). It counts requested block bytes, excluding
 allocator overhead, cursor results and scratch space. An oversized scan
 can evict other entries while building. It then finishes in scratch
-space without retaining a partial result. A shared scan reuses one
-allocation for two decode buffers and scratch space. Each decode
-buffer holds a header, one bitmap and a batch of doubles. Scratch
-space holds just one bitmap for scalar aggregates or one batch of
-32-bit keys for grouping. If a stored block cannot fit or its allocation fails, release the unfinished
+space without retaining a partial result. A shared scan makes one
+allocation for a bitmap and one decode buffer per missing input.
+Each decode buffer holds a header, one bitmap and a batch of doubles.
+A fully cached scan allocates only the bitmap. Grouping uses another
+256 bytes of automatic storage for its packed totals. If a stored block
+cannot fit or its allocation fails, release the unfinished
 lists and finish the scan in these buffers. If scratch allocation fails,
 use ordinary SQLite. Autocommit without reuse and adaptive plans to
 stream use the pair layout directly. A zero limit always streams.
@@ -325,7 +361,7 @@ does not restore them.
 
 ## Hardware and counters
 
-On Linux, both input arrays together target half the reported L1 data
+On Linux, the two ungrouped input arrays together target half the reported L1 data
 cache. Without a usable hint the defaults are 2048 integer pairs or
 1024 double pairs. Shared storage uses the double batch size for all
 vectors to keep block boundaries identical. Two dense integer inputs
