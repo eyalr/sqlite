@@ -53,7 +53,7 @@ struct ColumnPack {
   int failed;
 };
 typedef void (*ColumnKernel)(ColumnQuery*, const int*, const int*, int);
-typedef unsigned (*ColumnMask)(ColumnQuery*, const double*);
+typedef u32 (*ColumnMask)(ColumnQuery*, const double*);
 
 /*
 ** A packed pair omits NULL rows. A shared block holds one native-width
@@ -308,32 +308,37 @@ static void columnAvx512(ColumnQuery *q, const int *x, const int *y, int n){
 #endif /* COLUMN_SCAN_X86 */
 
 #ifdef COLUMN_SCAN_X86
-/* Return one bit per selected row. Process set bits in increasing order
-** so that a REAL sum rounds exactly as it does in sumStep(). */
+/* Compare 32 rows per call. Bit 0 is the first row. Keep the mask
+** width independent of the register width. */
 __attribute__((target("avx2")))
-static unsigned columnMask2(ColumnQuery *q, const double *x){
+static u32 columnMask2(ColumnQuery *q, const double *x){
   __m256d bound = _mm256_set1_pd(q->rBound);
   int j;
-  unsigned m = 0;
-  for(j=0; j<8; j+=4){
+  u32 m = 0;
+  for(j=0; j<32; j+=4){
     __m256d a = _mm256_loadu_pd(x+j);
     __m256d b = q->bEq ? _mm256_cmp_pd(a,bound,_CMP_EQ_OQ) :
                 q->bReverse ? _mm256_cmp_pd(bound,a,_CMP_LT_OQ)
                             : _mm256_cmp_pd(a,bound,_CMP_LT_OQ);
-    m |= (unsigned)_mm256_movemask_pd(b)<<j;
+    m |= (u32)_mm256_movemask_pd(b)<<j;
   }
-  return q->bInvert ? m^255 : m;
+  return m;
 }
 
 #ifndef SQLITE_COLUMN_SCAN_NO_AVX512
 __attribute__((target("avx512f")))
-static unsigned columnMask512(ColumnQuery *q, const double *x){
-  __m512d a = _mm512_loadu_pd(x);
-  __m512d b = _mm512_set1_pd(q->rBound);
-  unsigned m = q->bEq ? _mm512_cmp_pd_mask(a,b,_CMP_EQ_OQ) :
-               q->bReverse ? _mm512_cmp_pd_mask(b,a,_CMP_LT_OQ)
-                           : _mm512_cmp_pd_mask(a,b,_CMP_LT_OQ);
-  return q->bInvert ? m^255 : m;
+static u32 columnMask512(ColumnQuery *q, const double *x){
+  __m512d bound = _mm512_set1_pd(q->rBound);
+  u32 m = 0;
+  int j;
+  for(j=0; j<32; j+=8){
+    __m512d a = _mm512_loadu_pd(x+j);
+    __mmask8 b = q->bEq ? _mm512_cmp_pd_mask(a,bound,_CMP_EQ_OQ) :
+                 q->bReverse ? _mm512_cmp_pd_mask(bound,a,_CMP_LT_OQ)
+                             : _mm512_cmp_pd_mask(a,bound,_CMP_LT_OQ);
+    m |= (u32)b<<j;
+  }
+  return m;
 }
 #endif
 #endif
@@ -353,13 +358,20 @@ static void columnReal(ColumnQuery *q, double *x, double *y, int n){
   int i = 0;
 #ifdef COLUMN_SCAN_X86
   if( q->xMask ){
-    for(; i+8<=n; i+=8){
-      unsigned m = q->xMask(q,x+i);
-      if( q->aNull ) m &= ~q->aNull[i/8];
+    for(; i+32<=n; i+=32){
+      u32 m = q->xMask(q,x+i);
+      if( q->bInvert ) m = ~m;
+      if( q->aNull ){
+        /* x86 is little-endian. The bitmap need not be word-aligned. */
+        u32 omit;
+        memcpy(&omit,q->aNull+i/8,sizeof(omit));
+        m &= ~omit;
+      }
       if( !q->bSum ){
         q->nMatch += __builtin_popcount(m);
         continue;
       }
+      /* Visit selected values in row order for compensated SUM. */
       while( m ){
         int j = __builtin_ctz(m);
         columnRealAdd(q,y[i+j]);
@@ -817,17 +829,13 @@ static int columnPlan(
   return SQLITE_OK;
 }
 
-/* Compare a block once per group while it fits in L1. A sparse or wide
-** range is left to the original sorter before producing any output. */
-static int columnReduce(
+/* Reduce a numeric block, or compare once per key for small groups. */
+static void columnReduce(
   ColumnQuery *q, ColumnBlock *b, void *x, void *y
 ){
   if( q->pGroup ){
     ColumnGroups *g = q->pGroup;
     i64 k;
-    if( g->iMin>b->iMin ) g->iMin = b->iMin;
-    if( g->iMax<b->iMax ) g->iMax = b->iMax;
-    if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
     for(k=b->iMin; k<=b->iMax; k++){
       int j = (u32)k % COLUMN_NGROUP;
       q->iBound = (int)k;
@@ -843,7 +851,6 @@ static int columnReduce(
   }else{
     q->kernel(q,x,y,b->nPair);
   }
-  return 1;
 }
 
 #ifdef COLUMN_SCAN_TUNE
@@ -887,7 +894,7 @@ static SQLITE_NOINLINE int columnTrial(
 ){
   ColumnQuery other = *q;
   ColumnGroups g;
-  int i, ok;
+  int i;
   int n = q->nTrial;
   other.kernel = columnAvx2;
   other.xMask = columnMask2;
@@ -899,9 +906,8 @@ static SQLITE_NOINLINE int columnTrial(
     int j = (n+i)&1;
     u64 start = columnTime();
     u64 end;
-    ok = columnReduce(j ? q : &other,b,x,y);
+    columnReduce(j ? q : &other,b,x,y);
     end = columnTime();
-    if( !ok ) return 0;
     if( !start || end<=start || end-start>INT_MAX ){
       q->nTrial = -1;
     }else{
@@ -931,13 +937,39 @@ static int columnRun(
 ){
 #ifdef COLUMN_SCAN_TUNE
   int n = db->colScan.nBatch;
+#endif
+  if( q->pGroup ){
+    ColumnGroups *g = q->pGroup;
+    if( g->iMin>b->iMin ) g->iMin = b->iMin;
+    if( g->iMax<b->iMax ) g->iMax = b->iMax;
+    if( (i64)g->iMax-g->iMin>=COLUMN_NGROUP ) return 0;
+    /* With more than eight candidate keys, repeated comparisons cost
+    ** more than direct accumulation. The validated span ensures that
+    ** the low five bits uniquely identify each key. The range can only
+    ** grow, so after switching there is no further SIMD calibration. */
+    if( g->iMax-g->iMin>=8 || q->kernel==columnScalar ){
+      const int *a = x;
+      const int *v = y;
+      u32 mask = g->mask;
+      int i;
+      db->colScan.zKernel = "scalar";
+      db->colScan.iClass = -1;
+      for(i=0; i<b->nPair; i++){
+        int j = (u32)a[i] % COLUMN_NGROUP;
+        mask |= 1u<<j;
+        g->aValue[j] += q->bSum ? v[i] : 1;
+      }
+      g->mask = mask;
+      return 1;
+    }
+  }
+#ifdef COLUMN_SCAN_TUNE
   if( q->nTrial>=0 && b->nRow==n && b->nPair>=n/2 ){
     return columnTrial(db,q,b,x,y);
   }
-#else
-  UNUSED_PARAMETER(db);
 #endif
-  return columnReduce(q,b,x,y);
+  columnReduce(q,b,x,y);
+  return 1;
 }
 
 /* The pair layout always uses half the data area for each vector. */

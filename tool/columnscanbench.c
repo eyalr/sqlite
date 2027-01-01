@@ -288,25 +288,11 @@ static void report(
 /* Record individual scans so the cost of promotion stays visible. Each
 ** transaction starts with no retained columns. Change the bound on every
 ** numeric execution to ensure that cached inputs remain reusable. */
-static void traceLayout(
-  const char *mode, int trials, const char *name, const char *pairs,
-  int n, const int *runs
+static void traceQueries(
+  const char *mode, int trials, Work w, sqlite3_stmt **ap,
+  int count, int n, const int *runs
 ){
-  sqlite3_stmt *ap[8] = {0};
-  Work w = {0,0,BUILD,5000,1};
   int i, j;
-  int count;
-  w.zName = name;
-  if( runs ){
-    for(i=0; runs[i]; i++) n += runs[i];
-  }
-  if( pairs ){
-    count = preparePairs(ap,pairs);
-  }else{
-    ap[0] = prepare("SELECT x%16,sum(y) FROM fact GROUP BY 1 ORDER BY 1");
-    w.bound = 0;
-    count = 1;
-  }
   for(i=1; i<=trials; i++){
     Metrics prev, cur;
     int iRun = 0;
@@ -324,7 +310,7 @@ static void traceLayout(
         if( j==end ) end += runs[++iRun];
         k = iRun%2;
       }
-      if( strcmp(name,"selectivity")==0 ){
+      if( strcmp(w.zName,"selectivity")==0 ){
         static const int bounds[] = {100,5000,9900};
         w.bound = bounds[j%3];
       }
@@ -340,7 +326,66 @@ static void traceLayout(
     execSql("COMMIT");
     fflush(stdout);
   }
+}
+
+static void traceLayout(
+  const char *mode, int trials, const char *name, const char *pairs,
+  int n, const int *runs
+){
+  sqlite3_stmt *ap[8] = {0};
+  Work w = {0,0,BUILD,5000,1};
+  int i;
+  int count;
+  w.zName = name;
+  if( runs ){
+    for(i=0; runs[i]; i++) n += runs[i];
+  }
+  if( pairs ){
+    count = preparePairs(ap,pairs);
+  }else{
+    ap[0] = prepare("SELECT x%16,sum(y) FROM fact GROUP BY 1 ORDER BY 1");
+    w.bound = 0;
+    count = 1;
+  }
+  traceQueries(mode,trials,w,ap,count,n,runs);
   for(i=0; i<count; i++) OK(sqlite3_finalize(ap[i]));
+}
+
+/* Use the same numeric inputs and statement timer across kernels.
+** Include the initial fill, any conversion and the following hits. */
+static void traceKernels(const char *mode, int trials){
+  static const Work aReal[] = {
+    {"mixed",    "SELECT sum(r) FROM fact WHERE x<?", BUILD, 5000, 1},
+    {"low",      "SELECT sum(r) FROM fact WHERE r<?", BUILD, 14, 1},
+    {"half",     "SELECT sum(r) FROM fact WHERE r<?", BUILD, 714, 1},
+    {"high",     "SELECT sum(r) FROM fact WHERE r<?", BUILD, 1414, 1},
+    {"nullable", "SELECT sum(r) FROM fact WHERE n<?", BUILD, 5000, 1},
+    {"intsum",   "SELECT sum(y) FROM fact WHERE r<?", BUILD, 714, 1},
+    {"realcnt",  "SELECT count(*) FROM fact WHERE r>=?", BUILD, 714, 1},
+    {"fullsum",  "SELECT sum(r) FROM fact", BUILD, 0, 1}
+  };
+  static const int aMod[] = {1,2,4,8,9,16,32};
+  int i, j;
+  for(i=0; i<(int)(sizeof(aReal)/sizeof(aReal[0])); i++){
+    sqlite3_stmt *p = prepare(aReal[i].zSql);
+    traceQueries(mode,trials,aReal[i],&p,1,32,0);
+    OK(sqlite3_finalize(p));
+  }
+  for(i=0; i<(int)(sizeof(aMod)/sizeof(aMod[0])); i++){
+    for(j=0; j<2; j++){
+      char sql[100], name[24];
+      Work w = {name,sql,BUILD,0,1};
+      sqlite3_stmt *p;
+      sqlite3_snprintf(sizeof(name),name,"group_%s_%d",
+                       j ? "count" : "sum",aMod[i]);
+      sqlite3_snprintf(sizeof(sql),sql,
+          "SELECT x%%%d,%s FROM fact GROUP BY 1 ORDER BY 1",
+          aMod[i],j ? "count(*)" : "sum(y)");
+      p = prepare(sql);
+      traceQueries(mode,trials,w,&p,1,32,0);
+      OK(sqlite3_finalize(p));
+    }
+  }
 }
 
 static void measure(const Work *w, const char *mode, int trials){
@@ -416,7 +461,7 @@ int main(int argc, char **argv){
                    " | DB "
                    "stock|off|on|adaptive|shared|auto|cost TRIALS"
                    " [short|extra|tiny|budget|scans|sharing|layout|"
-                   "groups|history]"
+                   "groups|history|kernels]"
                    "\n",argv[0]);
     return 1;
   }
@@ -497,7 +542,7 @@ int main(int argc, char **argv){
        "prior_hits,step");
   if( argc==5
    && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0
-    || strcmp(argv[4],"history")==0)
+    || strcmp(argv[4],"history")==0 || strcmp(argv[4],"kernels")==0)
   ){
     execSql("SELECT sum(x+0) FROM fact NOT INDEXED");
     if( strcmp(argv[4],"history")==0 ){
@@ -510,6 +555,8 @@ int main(int argc, char **argv){
       traceLayout(mode,trials,"steady","xdxy",0,steady);
       traceLayout(mode,trials,"drift","xdxy",0,drift);
       traceLayout(mode,trials,"selectivity","xn",96,0);
+    }else if( strcmp(argv[4],"kernels")==0 ){
+      traceKernels(mode,trials);
     }else if( strcmp(argv[4],"groups")==0 ){
       traceLayout(mode,trials,"grouped",0,48,0);
     }else{

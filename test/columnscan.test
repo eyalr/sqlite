@@ -653,4 +653,49 @@ do_execsql_test 9.2 {
   SELECT sum(y) FROM widths WHERE x>0;
 } {-109}
 do_test 9.3 {lindex [colstats] 17} fallback
+# Bits 0 and 31, two overlapping NULL masks, an incomplete last word
+# and order-sensitive compensation. Check the ordinary and compact paths.
+do_execsql_test 10.0 {
+  CREATE TABLE lanes(i INT, x REAL, y REAL);
+  WITH RECURSIVE c(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM c WHERE i<4098
+  ) INSERT INTO lanes SELECT i, CASE WHEN i%32!=7 THEN i%32 END,
+    CASE WHEN i%32!=8 THEN
+      CASE i%4 WHEN 0 THEN 1e24 WHEN 2 THEN -1e24 ELSE 1.25 END
+    END FROM c;
+  SELECT count(y) FROM lanes WHERE x=0;
+  SELECT count(y) FROM lanes WHERE x=31;
+  SELECT count(y) FROM lanes WHERE x!=31;
+} {129 128 3715}
+do_test 10.1 {
+  set sql {SELECT sum(y) FROM lanes WHERE x>=0}
+  set ref [db one {SELECT sum(y) FROM lanes WHERE x+0>=0}]
+  for {set i 0} {$i<18} {incr i} {
+    if {[db one $sql]!=$ref} {error "wrong compensated sum"}
+  }
+  lindex [colstats] 17
+} compact
+do_execsql_test 10.2 {
+  SELECT count(y) FROM lanes WHERE 31<=x;
+  SELECT count(y) FROM lanes WHERE x<=0;
+  SELECT count(y) FROM lanes WHERE x>7.5;
+} {128 129 2944}
+
+# A later block can widen a group range. Preserve zero sums, gaps and
+# signs. Refuse keys 32 apart even if they occur in different blocks.
+do_execsql_test 11.0 {
+  CREATE TABLE buckets(k INT, v INT);
+  INSERT INTO buckets SELECT i%4-2, 0 FROM lanes;
+  INSERT INTO buckets VALUES(-16,5),(15,6),(-16,-5);
+  SELECT k,sum(v) FROM buckets GROUP BY k ORDER BY k;
+} {-16 0 -2 0 -1 0 0 0 1 0 15 6}
+do_test 11.1 {lindex [colstats] 6} scalar
+do_execsql_test 11.2 {
+  SELECT k,count(*) FROM buckets GROUP BY k ORDER BY k;
+} {-16 2 -2 1025 -1 1025 0 1025 1 1024 15 1}
+do_execsql_test 11.3 {
+  INSERT INTO buckets VALUES(16,42);
+  SELECT k,sum(v) FROM buckets GROUP BY k ORDER BY k;
+} {-16 0 -2 0 -1 0 0 0 1 0 15 6 16 42}
+do_test 11.4 {lindex [colstats] 17} fallback
 finish_test

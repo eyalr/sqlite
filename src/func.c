@@ -2077,7 +2077,19 @@ static double sumAsDouble(SumCtx *p){
 ** compensated steps and final rounding as the ordinary aggregate. */
 void sqlite3ColumnRealStep(SumCtx *p, double r){
   p->nNonInt++;
+#if defined(__SSE2_MATH__) && !defined(__FAST_MATH__)
+  /* SSE2 rounds each addition to double precision. Keep both running
+  ** values in registers, preserving the operation order of the volatile
+  ** implementation used for targets with excess precision. */
+  {
+    double s = p->rSum;
+    double t = s + r;
+    p->rErr += fabs(s)>fabs(r) ? (s - t) + r : (r - t) + s;
+    p->rSum = t;
+  }
+#else
   kahanBabuskaNeumaierStep(p, r);
+#endif
 }
 double sqlite3ColumnRealValue(SumCtx *p){
   assert( p->nNonInt>0 );

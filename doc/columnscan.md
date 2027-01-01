@@ -52,9 +52,15 @@ to exercise the optimization in those builds.
   The key can be an integer column or its remainder modulo a positive
   integer literal up to 32. The output is ascending. Matching ORDER BY
   and positional GROUP BY are supported. Keys must span at most 32
-  consecutive integer values. Gaps are allowed. The implementation
-  compares a cache-sized block against each candidate key and reduces
-  matching values. The ordinary sorter handles NULL inputs, wider ranges,
+  consecutive integer values. Gaps are allowed. With SIMD available and
+  a range of up to eight possible values, the kernel compares a block
+  against each candidate key. A wider range or a scalar build uses
+  one pass, adding directly to one of 32 slots. Within the validated
+  range the low five bits of a key are unique. A bitmap records which
+  slots are present even when a sum is zero. If later blocks widen the
+  range, the algorithm can switch without restarting or losing previous
+  sums. A range of more than 32 possible keys requires a full restart.
+  The ordinary sorter handles NULL inputs, wider ranges,
   filters, HAVING, LIMIT, DISTINCT, descending order and complex expressions.
   Each active cursor owns its small result until reset or finalization.
 * Numeric scans omit pairs with NULL in either input. Filtered COUNT(*)
@@ -62,9 +68,17 @@ to exercise the optimization in those builds.
   in at most four bytes, or numeric records read with REAL affinity.
   REAL columns may use SQLite's compact integer storage. Integer sums
   widen to 64 bits. The INT_MAX input-row limit prevents integer overflow.
-  REAL filters use vector comparisons where available. Each selected
-  double goes to SQLite's compensated SUM code in original row order.
-  An unfiltered REAL sum uses a scalar reduction. Empty sums return NULL.
+  For REAL filters, AVX2 and AVX-512F produce one mask for every 32 rows.
+  The scan applies inversion and NULL removal to the mask, counts set
+  bits for COUNT or visits them in increasing order for SUM. The final
+  incomplete batch uses scalar comparisons. Unfiltered REAL sums also
+  use a scalar reduction. Empty sums return NULL.
+
+REAL sums retain SQLite's compensated addition order. With SSE2 scalar
+math and fast-math disabled, the column accumulator can keep the sum and
+correction in registers. Other builds use the ordinary volatile step.
+No horizontal floating-point reduction or reordering of addends is used.
+Build without fast-math to preserve SQLite's floating-point semantics.
 
 For a rowid table leaf, the scan reads the payload length, skips the
 rowid varint and checks the local page boundary. It leaves the cursor
@@ -175,7 +189,7 @@ uses. Fixed shared storage avoids this cost. Fixed pairs can still be
 useful for a small known set of recurring projections.
 
 For compatibility, `PRAGMA column_scan_cost_aware` accepts and returns
-the legacy setting. It has no effect on V7 execution. The separate
+the legacy setting. It has no effect from V7 onward. The separate
 adaptive planner can still compare available SIMD widths.
 
 ## Adaptive planning
@@ -221,8 +235,10 @@ projections remain valid under the ordinary retention rules.
 
 On Linux x86-64 builds with both SIMD kernels, a monotonic clock and
 runtime AVX2 and AVX-512F support, keep separate measurements for SUM
-and COUNT on integer, REAL and grouped inputs. For the first sufficiently
-large scan in each class, compare both implementations on the same seven
+and COUNT on integer, REAL and small-range grouped inputs. The direct
+32-slot grouping loop skips calibration, reports a scalar kernel and
+clears the current class. For the first sufficiently large scan in
+each SIMD class, compare both implementations on the same seven
 full blocks. For compacted pairs require at least half the input rows
 to survive compaction. Shared vectors process all lanes with NULL masks.
 Require at least eight estimated blocks on a miss or eight retained blocks
@@ -239,8 +255,8 @@ transactions on the connection. Toggle `column_scan_adaptive` off and on
 to retrain after moving to different hardware. The counters are cumulative.
 
 When training is unavailable, incomplete or disabled, use the widest
-supported kernel, with the existing scalar path for unfiltered REAL sums
-and targets without an explicit SIMD implementation. Forced portable and
+supported kernel. Unfiltered REAL sums, direct grouping and targets
+without an explicit SIMD implementation use the scalar path. Forced portable and
 AVX2-only builds do not try to run an unavailable kernel.
 
 ## Memory and lifetime
@@ -378,6 +394,8 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench layout.db shared 2 layout > shared-trace.csv
 ./modified-bench layout.db auto 2 layout > auto-trace.csv
 ./modified-bench layout.db auto 2 history > auto-history.csv
+./stock-bench layout.db stock 1 kernels > stock-kernels.csv
+./modified-bench layout.db auto 1 kernels > auto-kernels.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -409,10 +427,17 @@ for repeated grouped sums. Each row includes a one-based step number
 within the transaction. The trace records per-query times, including the
 fill and conversion. Counter snapshots occur outside the timer. The
 `auto` setting enables automatic layout selection and adaptive planning.
-The `cost` setting is for benchmarking the older V6 build. In V7 it
+The `cost` setting is for benchmarking the older V6 build. From V7 onward it
 has the same effect as `auto`. The `history` subset alternates
 sparse and dense runs, including short bursts and changing run lengths.
 It also varies predicate selectivity on the nullable column.
+
+The `kernels` subset uses the same fixture. It runs 32 calls per
+transaction for each of eight numeric cases and fourteen grouped SUM
+and COUNT cases. The latter use a remainder modulo 1, 2, 4, 8, 9, 16 or
+32. Every case starts with empty decoded storage. A promotion, if
+applicable, occurs on query 14. Use steps 17 through 32 to measure
+steady reuse separately from setup.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use
