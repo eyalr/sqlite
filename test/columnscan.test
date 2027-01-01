@@ -665,4 +665,76 @@ do_test 8.18 {
 } {0 {0 0 0}}
 do_execsql_test 8.19 {SELECT sum(d) FROM t WHERE c=3} 131084
 do_test 8.20 {lindex [colstats] 7} 1
+
+# A new cost-aware run has no history. The estimate is advisory and
+# timing can be unavailable, so allow either decision on the first run.
+do_execsql_test 9.0 {
+  PRAGMA column_scan_cost_aware;
+  PRAGMA column_scan_auto_layout=ON;
+  PRAGMA column_scan_cost_aware=ON;
+  PRAGMA column_scan_cost_aware;
+} {0 1}
+proc costhits {n} {
+  for {set i 0} {$i<$n} {incr i} {
+    if {[db one {SELECT sum(b) FROM t WHERE c=3}]!=43696} {error sum}
+  }
+  return [colstats]
+}
+do_test 9.1 {
+  set st [costhits 10]
+  list [llength $st] [lindex $st 31] [lrange $st 37 38] \
+       [expr {[lindex $st 17] in {cost promote}}]
+} {39 1 {48 0} 1}
+do_test 9.2 {
+  set promoted [expr {[lindex $st 17] eq "promote"}]
+  list [expr {[lindex $st 32]==!$promoted}] \
+       [expr {([lindex $st 28]>0)==$promoted}] \
+       [expr {!$promoted || ([lindex $st 36]>0 && [lindex $st 36]<=48)}]
+} {1 1 1}
+
+# The first run had nine fully cached hits. The next decision has no
+# predicted future hits, so it must veto the copy without sampling.
+do_execsql_test 9.3 {
+  SELECT sum(c) FROM t WHERE b=2;
+  SELECT sum(c) FROM t WHERE b=2;
+  SELECT sum(c) FROM t WHERE b=2;
+} {65544 65544 65544}
+do_test 9.4 {
+  set st [costhits 9]
+  list [lindex $st 17] [lindex $st 28] [lindex $st 31] [lrange $st 33 38]
+} {cost 0 2 {0 0 0 0 0 9}}
+do_test 9.5 {
+  set st [costhits 50]
+  list [lindex $st 17] [lindex $st 31]
+} {hit 2}
+
+# A missing input ends the longer second run. A third run can use it.
+do_execsql_test 9.6 {SELECT sum(d) FROM t WHERE c=3} 131084
+do_test 9.7 {
+  set st [costhits 9]
+  list [lindex $st 31] [lrange $st 37 38]
+} {3 {50 59}}
+do_execsql_test 9.8 {PRAGMA shrink_memory}
+do_test 9.9 {
+  set st [colstats]
+  list [lindex $st 4] [lindex $st 31] [lrange $st 33 38]
+} {0 3 {0 0 0 0 0 0}}
+do_test 9.10 {
+  for {set i 0} {$i<26} {incr i} {
+    if {[db one {SELECT sum(d) FROM t WHERE c=3}]!=131084} {error sum}
+  }
+  lrange [colstats] 37 38
+} {4 0}
+do_test 9.11 {
+  for {set i 0} {$i<11} {incr i} {
+    set v [db eval {SELECT d%3,sum(c) FROM t GROUP BY 1}]
+  }
+  list $v [lrange [colstats] 37 38]
+} {{1 98313} {48 0}}
+do_execsql_test 9.12 {
+  PRAGMA column_scan_cost_aware=OFF;
+  PRAGMA column_scan_cost_aware;
+  PRAGMA column_scan_auto_layout;
+} {0 1}
+do_test 9.13 {lindex [colstats] 4} 0
 finish_test

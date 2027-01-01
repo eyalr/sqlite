@@ -1182,8 +1182,9 @@ void sqlite3Pragma(
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
     int i = db->colScan.iClass;
-    pParse->nMem = 31;
-    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiiiiiiiiii",
+    struct ColumnLayout *s = &db->colScan.layout;
+    pParse->nMem = 39;
+    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiiiiiiiiii" "iiiiiiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
         (int)db->colScan.nStream, (int)db->colScan.nFallback,
         db->colScan.nByte, db->colScan.nBatch, db->colScan.zKernel,
@@ -1197,10 +1198,11 @@ void sqlite3Pragma(
         i<0 ? 0 : db->colScan.aTime[i][1],
         (int)db->colScan.nColumn, (int)db->colScan.nReuse,
         (int)db->colScan.nPartial,
-        (int)db->colScan.layout.nPromote, (int)db->colScan.layout.nHit,
-        (int)db->colScan.layout.nRetire, (int)db->colScan.layout.nSkip,
-        db->colScan.layout.hot.nByte, db->colScan.layout.nsShared,
-        db->colScan.layout.nsPair);
+        (int)s->nPromote, (int)s->nHit, (int)s->nRetire, (int)s->nSkip,
+        s->hot.nByte, s->nsShared, s->nsPair,
+        (int)s->nCheck, (int)s->nReject, s->cost.nBlock,
+        s->cost.nsCopy, s->cost.nsSave, s->cost.nPayback,
+        s->cost.nFuture, s->cost.nPast);
     break;
   }
 #endif
@@ -1217,7 +1219,7 @@ void sqlite3Pragma(
       }
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-      if( (mask & (SQLITE_ColumnShare|SQLITE_ColumnAuto))!=0
+      if( (mask & (SQLITE_ColumnShare|SQLITE_ColumnAuto|SQLITE_ColumnCost))!=0
        && ((db->flags & mask)!=0)!=sqlite3GetBoolean(zRight,0)
       ){
         sqlite3ColumnScanClear(db);

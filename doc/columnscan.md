@@ -174,8 +174,8 @@ and first two compact hits. The timing covers in-memory execution inside
 the VDBE and excludes SQL preparation, cache lookup and client overhead.
 A compact pair must reduce measured time by at least 5% to stay resident.
 After an unsuccessful timing trial, continue sharing until the candidate
-changes or a miss resets the history. If timing is unavailable, the
-streak and memory rules still apply.
+changes or a miss resets the history. With cost checks off and no clock,
+the streak and memory rules still apply.
 
 A different pair using already resident inputs can interrupt the compact
 pair twice. The third consecutive interruption releases the copy. A miss
@@ -189,6 +189,59 @@ predict whether future queries will recover the conversion cost. A short
 burst may pay to build a copy and never use it. A change in selectivity
 or aggregate can affect the timing comparison. Measure complete sequences
 with representative bind values and compare the two fixed layouts.
+
+### Estimating whether the copy will pay off
+
+Use the following settings for a cost check before automatic conversion.
+
+```sql
+PRAGMA column_scan = ON;
+PRAGMA column_scan_auto_layout = ON;
+PRAGMA column_scan_cost_aware = ON;
+PRAGMA column_scan_cost_aware;       -- expect 1
+```
+
+The cost check is optional. It has no effect on a fixed layout. It works
+with or without SIMD calibration. Turning it on or off clears retained
+inputs, the history and calibration. As before, use an explicit read
+transaction or enable `column_scan_reuse` to retain inputs.
+
+The connection tracks the last completed run for four recently used
+projection keys. A run consists of consecutive full hits, whether shared
+or compact. A miss that needs new inputs ends a run. The next successful
+hit for another key also ends it. The initial fill does not count. Keys
+use the same identity as the compact pair. The history stores no input
+values or borrowed blocks. Releasing the cached snapshot clears it.
+
+The existing promotion threshold still applies. At the candidate hit,
+subtract hits so far, including this one, from the last completed run
+length. Clamp the result at zero. Without history, assume four additional
+hits for dense homogeneous scalar pairs or pairs with a REAL operand,
+and 48 for the other candidates. These are conservative starting
+assumptions for dense and REAL scans. Recorded lengths saturate at 65,535.
+
+With no predicted hits or no usable clock, stay shared. Otherwise sample
+up to seven shared blocks spaced over the input, skipping the final
+possibly short block. For each sample, pack one private block and time
+both layouts on the same rows in alternating order. Use private
+accumulators and the selected kernel. Free the block before sampling
+another. The existing retained-byte limit applies to sample blocks.
+The estimator does not read table pages or change logical scan counts.
+
+Take the median copy time and the median paired reduction saving in
+nanoseconds per input block. Cap the saving at the median whole shared
+scan time per block. Require at least 10% of that time in savings. Divide
+1.5 times the estimated cost by the positive saving and round up. The
+50% margin allows for colder destination pages and larger allocations.
+Proceed only if the predicted remaining hits cover that many scans.
+The ordinary post-conversion trial can still retire the compact copy.
+
+A cost rejection leaves the current scan on shared columns. It does not
+retry until a new streak begins. A sudden change from short to long runs
+can delay an otherwise profitable conversion. The clock measures warm
+blocks and includes timing noise. The estimate cannot guarantee savings.
+A preflight failure also leaves the query on the shared path. The memory
+limit and ordinary error and interrupt handling remain in force.
 
 ## Adaptive planning
 
@@ -338,8 +391,16 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | compact_bytes | Portion of bytes used by the current compact copy |
 | shared_ns | Median shared scan time at the last promotion, or zero |
 | compact_ns | Median at the end of its compact trial, or zero |
+| cost_checks | Candidate conversions submitted to the estimator |
+| cost_rejects | Completed shared scans where the estimator vetoed conversion |
+| sample_blocks | Blocks timed in the latest cost check |
+| copy_ns | Median sample copy cost per block in nanoseconds |
+| saving_ns | Estimated saving per input block, possibly negative |
+| break_even | Additional hits to cover the adjusted cost, or 0 if unknown |
+| forecast | Predicted remaining full hits at the latest check |
+| prior_hits | Previous completed hit count for that key, or 0 if unknown |
 
-The first 24 fields retain their original order. A shared input used in
+The first 31 fields retain their original order. A shared input used in
 both roles is counted once per query. A partial fill increments builds,
 column_builds, column_reuses and partial_hits. A deferred scan that uses
 the pair path does not count as a partial hit. A promotion counts as a
@@ -348,9 +409,14 @@ not increment column_reuses. The derived copy occupies no column slot.
 Snapshot invalidation resets both layout medians. A demotion retains
 the most recent timings until invalidation or the next promotion.
 
+The last six fields describe the latest cost check until cache release.
+A zero sample count can indicate a zero forecast, an unavailable clock
+or a failed first sample. The check count includes attempts interrupted
+before a decision. A cost rejection is separate from a failed full copy.
+
 The decision is
 `size`, `rejected`, `negative`, `budget`, `deferred`, `stream`, `build`,
-`partial`, `hit`, `promote`, `compact`, `retire`, `skip`, `fallback`, `empty`
+`partial`, `hit`, `promote`, `compact`, `retire`, `cost`, `skip`, `fallback`, `empty`
 or `error`. The retire decision records the compact hit that failed the
 timing comparison. A query that never matches a scan leaves the
 previous decision in place. A probe rejection is separate from a fallback
@@ -388,6 +454,8 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./stock-bench layout.db stock 2 layout > stock-trace.csv
 ./modified-bench layout.db shared 2 layout > shared-trace.csv
 ./modified-bench layout.db auto 2 layout > auto-trace.csv
+./modified-bench layout.db cost 2 layout > cost-trace.csv
+./modified-bench layout.db cost 2 history > cost-history.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -419,6 +487,9 @@ for repeated grouped sums. Each row includes a one-based step number
 within the transaction. The trace records per-query times, including the
 fill and conversion. Counter snapshots occur outside the timer. The
 `auto` setting enables automatic layout selection and adaptive planning.
+The `cost` setting adds the cost check. The `history` subset alternates
+sparse and dense runs, including short bursts and changing run lengths.
+It also varies predicate selectivity on the nullable column.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use

@@ -1764,6 +1764,17 @@ struct sqlite3 {
       int aTime[7];               /* Recent whole-scan times in nanoseconds */
       int nsShared, nsPair;       /* Most recent medians */
       u32 nPromote, nHit, nRetire, nSkip;
+      struct ColumnRun {
+        struct ColumnProjection key;   /* No owned blocks */
+        int nPast;                     /* Last completed streak */
+      } aRun[4];
+      int nCurrent;                    /* Consecutive hits on aRun[0] */
+      struct ColumnCost {
+        int nBlock;                    /* Sampled shared blocks */
+        int nsCopy, nsSave;            /* Estimated cost and saving per block */
+        int nPayback, nFuture, nPast;  /* Numbers of hits */
+      } cost;
+      u32 nCheck, nReject;             /* Cost estimates and vetoes */
     } layout;
     u32 iVersion;                /* Pager version of this snapshot */
     int nEntry;                  /* Number of occupied slots */
@@ -1996,6 +2007,7 @@ struct sqlite3 {
 # define SQLITE_ColumnAdapt   HI(0x00200) /* Plan and tune column scans */
 # define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
 # define SQLITE_ColumnAuto    HI(0x00800) /* Choose the retained layout */
+# define SQLITE_ColumnCost    HI(0x01000) /* Estimate layout conversion cost */
 void sqlite3ColumnScanClear(sqlite3*);
 #endif
 

@@ -232,7 +232,7 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
 /* Read counters using a fresh statement, outside the timed region. */
 typedef struct Metrics Metrics;
 struct Metrics {
-  int a[31];
+  int a[39];
   char zKernel[16];
   char zDecision[16];
 };
@@ -242,7 +242,7 @@ static void stats(Metrics *m){
   int i;
   memset(m,0,sizeof(*m));
   if( sqlite3_step(p)==SQLITE_ROW ){
-    for(i=0; i<sqlite3_column_count(p) && i<31; i++){
+    for(i=0; i<sqlite3_column_count(p) && i<39; i++){
       if( i==6 || i==17 ){
         const unsigned char *z = sqlite3_column_text(p,i);
         if( z ) sqlite3_snprintf(16,i==6 ? m->zKernel : m->zDecision,"%s",z);
@@ -279,20 +279,27 @@ static void report(
   for(j=21; j<24; j++) printf(",%d",cur->a[j]-prev->a[j]);
   printf(",%d,%d",cur->a[7],prev->a[4]);
   for(j=24; j<28; j++) printf(",%d",cur->a[j]-prev->a[j]);
-  printf(",%d,%d,%d,%d\n",cur->a[28],cur->a[29],cur->a[30],step);
+  for(j=28; j<31; j++) printf(",%d",cur->a[j]);
+  for(j=31; j<33; j++) printf(",%d",cur->a[j]-prev->a[j]);
+  for(j=33; j<39; j++) printf(",%d",cur->a[j]);
+  printf(",%d\n",step);
 }
 
 /* Record individual scans so the cost of promotion stays visible. Each
 ** transaction starts with no retained columns. Change the bound on every
 ** numeric execution to ensure that cached inputs remain reusable. */
 static void traceLayout(
-  const char *mode, int trials, const char *name, const char *pairs, int n
+  const char *mode, int trials, const char *name, const char *pairs,
+  int n, const int *runs
 ){
   sqlite3_stmt *ap[8] = {0};
   Work w = {0,0,BUILD,5000,1};
   int i, j;
   int count;
   w.zName = name;
+  if( runs ){
+    for(i=0; runs[i]; i++) n += runs[i];
+  }
   if( pairs ){
     count = preparePairs(ap,pairs);
   }else{
@@ -302,6 +309,8 @@ static void traceLayout(
   }
   for(i=1; i<=trials; i++){
     Metrics prev, cur;
+    int iRun = 0;
+    int end = runs ? runs[0] : 0;
     execSql("BEGIN");
     stats(&prev);
     for(j=0; j<n; j++){
@@ -311,6 +320,14 @@ static void traceLayout(
       /* The changing workload visits six other pairs between two runs
       ** of 48 repeated queries. Both transitions are timed. */
       int k = count==1 || j<48 ? 0 : j<54 ? j-47 : 7;
+      if( runs ){
+        if( j==end ) end += runs[++iRun];
+        k = iRun%2;
+      }
+      if( strcmp(name,"selectivity")==0 ){
+        static const int bounds[] = {100,5000,9900};
+        w.bound = bounds[j%3];
+      }
       check(k<count,"invalid layout sequence");
       one[0] = ap[k];
       t = nowMs();
@@ -397,8 +414,9 @@ int main(int argc, char **argv){
   if( argc!=4 && argc!=5 ){
     fprintf(stderr,"Usage: %s DB create|create-wide|create-layout ROWS"
                    " | DB "
-                   "stock|off|on|adaptive|shared|auto TRIALS"
-                   " [short|extra|tiny|budget|scans|sharing|layout|groups]"
+                   "stock|off|on|adaptive|shared|auto|cost TRIALS"
+                   " [short|extra|tiny|budget|scans|sharing|layout|"
+                   "groups|history]"
                    "\n",argv[0]);
     return 1;
   }
@@ -428,7 +446,14 @@ int main(int argc, char **argv){
           "shared columns unavailable");
     OK(sqlite3_finalize(p));
   }
-  if( strcmp(mode,"auto")==0 ){
+  if( strcmp(mode,"cost")==0 ){
+    execSql("PRAGMA column_scan_cost_aware=ON");
+    p = prepare("PRAGMA column_scan_cost_aware");
+    check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
+          "cost-aware selection unavailable");
+    OK(sqlite3_finalize(p));
+  }
+  if( strcmp(mode,"auto")==0 || strcmp(mode,"cost")==0 ){
     execSql("PRAGMA column_scan_auto_layout=ON");
     p = prepare("PRAGMA column_scan_auto_layout");
     check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
@@ -436,7 +461,7 @@ int main(int argc, char **argv){
     OK(sqlite3_finalize(p));
   }
   if( strcmp(mode,"adaptive")==0 || strcmp(mode,"shared")==0
-   || strcmp(mode,"auto")==0
+   || strcmp(mode,"auto")==0 || strcmp(mode,"cost")==0
   ){
     execSql("PRAGMA column_scan=ON;PRAGMA column_scan_adaptive=ON");
     p = prepare("PRAGMA column_scan_adaptive");
@@ -467,19 +492,32 @@ int main(int argc, char **argv){
        "deferred,calibrations,decision,estimated_rows,kernel,avx2_ns,"
        "avx512_ns,column_builds,column_reuses,partial_hits,entries,"
        "bytes_before,promotions,compact_hits,demotions,promotion_skips,"
-       "compact_bytes,shared_ns,compact_ns,step");
+       "compact_bytes,shared_ns,compact_ns,cost_checks,"
+       "cost_rejects,sample_blocks,copy_ns,saving_ns,break_even,forecast,"
+       "prior_hits,step");
   if( argc==5
-   && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0)
+   && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0
+    || strcmp(argv[4],"history")==0)
   ){
     execSql("SELECT sum(x+0) FROM fact NOT INDEXED");
-    if( strcmp(argv[4],"groups")==0 ){
-      traceLayout(mode,trials,"grouped",0,48);
+    if( strcmp(argv[4],"history")==0 ){
+      /* Separate sparse runs with three scans of a dense pair. The
+      ** first sparse scan fills the cache and does not count as a hit. */
+      static const int burst[] = {10,3,9,3,9,3,9,3,9,3,9,3,9,3,9,3,0};
+      static const int steady[] = {65,3,64,3,64,0};
+      static const int drift[] = {10,3,72,3,12,3,64,0};
+      traceLayout(mode,trials,"bursts","xdxy",0,burst);
+      traceLayout(mode,trials,"steady","xdxy",0,steady);
+      traceLayout(mode,trials,"drift","xdxy",0,drift);
+      traceLayout(mode,trials,"selectivity","xn",96,0);
+    }else if( strcmp(argv[4],"groups")==0 ){
+      traceLayout(mode,trials,"grouped",0,48,0);
     }else{
-      traceLayout(mode,trials,"dense","xy",96);
-      traceLayout(mode,trials,"nullable","xn",96);
-      traceLayout(mode,trials,"sparse","xd",96);
-      traceLayout(mode,trials,"mixed","xr",48);
-      traceLayout(mode,trials,"changing","xdxyxzxwyzywzwxn",102);
+      traceLayout(mode,trials,"dense","xy",96,0);
+      traceLayout(mode,trials,"nullable","xn",96,0);
+      traceLayout(mode,trials,"sparse","xd",96,0);
+      traceLayout(mode,trials,"mixed","xr",48,0);
+      traceLayout(mode,trials,"changing","xdxyxzxwyzywzwxn",102,0);
     }
     OK(sqlite3_close(db));
     return 0;

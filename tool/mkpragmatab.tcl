@@ -98,9 +98,14 @@ set pragma_def {
   ARG:  SQLITE_ColumnAuto
   IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
+  NAME: column_scan_cost_aware
+  TYPE: FLAG
+  ARG:  SQLITE_ColumnCost
+  IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
+
   NAME: column_scan_stats
   FLAG: Result0
-  COLS: builds hits streams fallbacks bytes batch_rows kernel entries evictions grouped real_scans bypasses probes rejections budget_streams deferred calibrations decision estimated_rows avx2_ns avx512_ns column_builds column_reuses partial_hits promotions compact_hits demotions promotion_skips compact_bytes shared_ns compact_ns
+  COLS: builds hits streams fallbacks bytes batch_rows kernel entries evictions grouped real_scans bypasses probes rejections budget_streams deferred calibrations decision estimated_rows avx2_ns avx512_ns column_builds column_reuses partial_hits promotions compact_hits demotions promotion_skips compact_bytes shared_ns compact_ns cost_checks cost_rejects sample_blocks copy_ns saving_ns break_even forecast prior_hits
   IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
   NAME: automatic_index
