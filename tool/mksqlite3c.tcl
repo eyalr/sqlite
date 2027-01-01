@@ -429,6 +429,7 @@ set flist {
    vdbeaux.c
    vdbeapi.c
    vdbetrace.c
+   columnscan.c
    vdbe.c
    vdbeblob.c
    vdbesort.c

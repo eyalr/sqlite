@@ -918,6 +918,9 @@ int sqlite3_db_release_memory(sqlite3 *db){
   if( !sqlite3SafetyCheckOk(db) ) return SQLITE_MISUSE_BKPT;
 #endif
   sqlite3_mutex_enter(db->mutex);
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  sqlite3ColumnScanClear(db);
+#endif
   sqlite3BtreeEnterAll(db);
   for(i=0; i<db->nDb; i++){
     Btree *pBt = db->aDb[i].pBt;

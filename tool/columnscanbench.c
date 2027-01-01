@@ -1,0 +1,230 @@
+/*
+** The author disclaims copyright to this source code.  In place of
+** a legal notice, here is a blessing:
+**
+**    May you do good and not evil.
+**    May you find forgiveness for yourself and forgive others.
+**    May you share freely, never taking more than you give.
+**
+*************************************************************************
+** SQL benchmark for SQLITE_ENABLE_COLUMN_SCAN. Build once against each
+** library. Use "create" only on a new disposable database. Run the
+** variants serially on the same machine and compare result checksums.
+*/
+#define _POSIX_C_SOURCE 200809L
+#include "sqlite3.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef sqlite3_int64 i64;
+typedef sqlite3_uint64 u64;
+static sqlite3 *db;
+static int nRow;
+
+static void check(int ok, const char *z){
+  if( !ok ){
+    fprintf(stderr,"%s (%s)\n",z,db ? sqlite3_errmsg(db) : "no database");
+    exit(1);
+  }
+}
+#define OK(x) check((x)==SQLITE_OK,#x)
+static void execSql(const char *z){
+  check(sqlite3_exec(db,z,0,0,0)==SQLITE_OK,z);
+}
+static sqlite3_stmt *prepare(const char *z){
+  sqlite3_stmt *p;
+  check(sqlite3_prepare_v2(db,z,-1,&p,0)==SQLITE_OK,z);
+  return p;
+}
+static double nowMs(void){
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC,&ts);
+  return 1000.0*ts.tv_sec + 1e-6*ts.tv_nsec;
+}
+static unsigned int randomValue(void){
+  static unsigned int s = 983145;
+  s ^= s<<13;
+  s ^= s>>17;
+  s ^= s<<5;
+  return s % 10000;
+}
+
+/* Use identical distributions for the indexed and unindexed keys.
+** Only the final row of mixed has a non-integer storage class. */
+static void populate(void){
+  int i;
+  sqlite3_stmt *p;
+  execSql("BEGIN; CREATE TABLE fact(x INT,y INT,z INT,n INT,mixed,pad);"
+          "CREATE TABLE dim(id INTEGER PRIMARY KEY,weight INT);"
+          "WITH RECURSIVE c(i) AS (VALUES(0) UNION ALL SELECT i+1"
+          " FROM c WHERE i<99) INSERT INTO dim SELECT i,i%11 FROM c");
+  p = prepare("INSERT INTO fact VALUES(?1,?2,?1,?3,?4,zeroblob(40))");
+  for(i=0; i<nRow; i++){
+    int x = randomValue();
+    int y = (int)randomValue()-5000;
+    OK(sqlite3_bind_int(p,1,x));
+    OK(sqlite3_bind_int(p,2,y));
+    if( i%5 ) OK(sqlite3_bind_int(p,3,y));
+    else OK(sqlite3_bind_null(p,3));
+    if( i+1==nRow ) OK(sqlite3_bind_text(p,4,"17",-1,SQLITE_STATIC));
+    else OK(sqlite3_bind_int(p,4,y));
+    check(sqlite3_step(p)==SQLITE_DONE,"insert");
+    OK(sqlite3_reset(p));
+  }
+  OK(sqlite3_finalize(p));
+  execSql("CREATE INDEX cover ON fact(z,y); COMMIT");
+}
+
+#define AUTO 0
+#define BUILD 1
+#define WARM 2
+#define SERIES 3
+#define WRITE 4
+#define QSUM "SELECT sum(y) FROM fact WHERE x<?"
+typedef struct Work Work;
+struct Work {
+  const char *zName;
+  const char *zSql;
+  int kind;
+  int bound;
+  int repeat;
+};
+static const Work workloads[] = {
+  {"autocommit", QSUM, AUTO, 5000, 1},
+  {"first", QSUM, BUILD, 5000, 1},
+  {"repeat", QSUM, WARM, 5000, 1},
+  {"ten_scans", QSUM, SERIES, 5000, 10},
+  {"count", "SELECT count(*) FROM fact WHERE x>=?", WARM, 5000, 1},
+  {"equality", "SELECT count(*) FROM fact WHERE x=?", WARM, 71, 1},
+  {"nullable", "SELECT sum(n) FROM fact WHERE x<?", WARM, 5000, 1},
+  {"unfiltered", "SELECT sum(y) FROM fact NOT INDEXED", WARM, 0, 1},
+  {"selective", QSUM, WARM, 10, 1},
+  {"index_broad", "SELECT sum(y) FROM fact WHERE z<?", WARM, 5000, 1},
+  {"index_narrow", "SELECT sum(y) FROM fact WHERE z<?", WARM, 10, 1},
+  {"primary_key", "SELECT y FROM fact WHERE rowid=?", WARM, 1, 1000},
+  {"group_by", "SELECT x%16,sum(y) FROM fact GROUP BY 1 ORDER BY 1",
+    WARM, 0, 1},
+  {"join", "SELECT sum(y*weight) FROM fact JOIN dim ON id=x%100",
+    WARM, 0, 1},
+  {"expression", "SELECT sum(y+1) FROM fact WHERE x<?", WARM, 5000, 1},
+  {"late_fallback", "SELECT sum(mixed) FROM fact", BUILD, 0, 1},
+  {"known_fallback", "SELECT sum(mixed) FROM fact", WARM, 0, 1},
+  {"updates", "UPDATE fact SET n=n+1 WHERE rowid=?", WRITE, 1, 1000}
+};
+
+/* Include binding, execution, consuming all rows, and reset. Hash each
+** integer result and its storage class, in order, for comparison. */
+static u64 run(const Work *w, sqlite3_stmt *p, int trial){
+  int j;
+  u64 hash = 0;
+  for(j=0; j<w->repeat; j++){
+    int rc;
+    if( w->bound ){
+      int v = w->bound+(trial+3*j)%9-4;
+      if( w->repeat==1000 ) v = 1+(j*7919+trial*179)%nRow;
+      OK(sqlite3_bind_int(p,1,v));
+    }
+    while( (rc=sqlite3_step(p))==SQLITE_ROW ){
+      int k;
+      for(k=0; k<sqlite3_column_count(p); k++){
+        int t = sqlite3_column_type(p,k);
+        check(t==SQLITE_INTEGER || t==SQLITE_NULL,"non-integer result");
+        hash = hash*1000003 + 37*(u64)sqlite3_column_int64(p,k) + t;
+      }
+    }
+    check(rc==SQLITE_DONE,w->zName);
+    if( w->kind==WRITE ) hash += sqlite3_changes(db);
+    OK(sqlite3_reset(p));
+  }
+  return hash;
+}
+
+/* Read counters using a fresh statement, outside the timed region. */
+static void stats(int *a){
+  sqlite3_stmt *p = prepare("PRAGMA column_scan_stats");
+  int i;
+  if( sqlite3_step(p)==SQLITE_ROW ){
+    for(i=0; i<5; i++) a[i] = sqlite3_column_int(p,i);
+  }
+  OK(sqlite3_finalize(p));
+}
+static void measure(const Work *w, const char *mode, int trials){
+  sqlite3_stmt *p = prepare(w->zSql);
+  int i, j;
+  int prev[5] = {0}, cur[5] = {0};
+  if( w->kind==WARM ) execSql("BEGIN");
+  if( w->kind!=WRITE ) run(w,p,0);
+  for(i=1; i<=trials; i++){
+    u64 hash;
+    double ms;
+    if( w->kind==BUILD || w->kind==WRITE ) execSql("BEGIN");
+    stats(prev);
+    ms = nowMs();
+    if( w->kind==SERIES ) execSql("BEGIN");
+    hash = run(w,p,i);
+    if( w->kind==SERIES ) execSql("COMMIT");
+    ms = nowMs()-ms;
+    stats(cur);
+    if( w->kind==BUILD ) execSql("COMMIT");
+    if( w->kind==WRITE ) execSql("ROLLBACK");
+    printf("%s,%d,%s,%d,%d,%.6f,%llu",mode,nRow,w->zName,i,w->repeat,
+           ms,(unsigned long long)hash);
+    for(j=0; j<4; j++) printf(",%d",cur[j]-prev[j]);
+    printf(",%d\n",cur[4]);
+  }
+  if( w->kind==WARM ) execSql("COMMIT");
+  OK(sqlite3_finalize(p));
+  fflush(stdout);
+}
+
+int main(int argc, char **argv){
+  int i, trials;
+  const char *mode;
+  sqlite3_stmt *p;
+  if( argc!=4 && argc!=5 ){
+    fprintf(stderr,"Usage: %s DB create ROWS | DB stock|off|on TRIALS"
+                   " [short]\n",argv[0]);
+    return 1;
+  }
+  mode = argv[2];
+  if( strcmp(mode,"create")==0 ){
+    FILE *in = fopen(argv[1],"rb");
+    check(!in,"choose a new database file");
+    nRow = atoi(argv[3]);
+    check(nRow>=1000 && nRow<=10000000,"row count");
+    OK(sqlite3_open(argv[1],&db));
+    populate();
+    OK(sqlite3_close(db));
+    return 0;
+  }
+  trials = atoi(argv[3]);
+  check(trials>0 && trials<=100,"trial count");
+  OK(sqlite3_open_v2(argv[1],&db,SQLITE_OPEN_READWRITE,0));
+  execSql("PRAGMA cache_size=-1200000; PRAGMA mmap_size=0;"
+          "PRAGMA temp_store=MEMORY");
+  if( strcmp(mode,"on")==0 ) execSql("PRAGMA column_scan=ON");
+  p = prepare("PRAGMA column_scan");
+  if( strcmp(mode,"stock")==0 ){
+    check(sqlite3_step(p)==SQLITE_DONE,"expected stock SQLite");
+  }else{
+    check(sqlite3_step(p)==SQLITE_ROW
+          && sqlite3_column_int(p,0)==(strcmp(mode,"on")==0),
+          "incorrect column_scan setting");
+  }
+  OK(sqlite3_finalize(p));
+  p = prepare("SELECT count(*) FROM fact NOT INDEXED");
+  check(sqlite3_step(p)==SQLITE_ROW,"count rows");
+  nRow = sqlite3_column_int(p,0);
+  OK(sqlite3_finalize(p));
+  fprintf(stderr,"%s %s\n",mode,sqlite3_sourceid());
+  puts("mode,rows,workload,trial,calls,ms,checksum,builds,hits,streams,"
+       "fallbacks,bytes");
+  for(i=0; i<(int)(sizeof(workloads)/sizeof(Work)); i++){
+    if( argc==5 && i>3 ) break;
+    measure(&workloads[i],mode,trials);
+  }
+  OK(sqlite3_close(db));
+  return 0;
+}

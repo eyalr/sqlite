@@ -3800,6 +3800,9 @@ static SQLITE_NOINLINE int btreeBeginTrans(
       }
 #endif
     }
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+    if( wrflag && p==p->db->aDb[0].pBt ) sqlite3ColumnScanClear(p->db);
+#endif
     p->inTrans = (wrflag?TRANS_WRITE:TRANS_READ);
     if( p->inTrans>pBt->inTransaction ){
       pBt->inTransaction = p->inTrans;
@@ -4383,6 +4386,9 @@ static void btreeEndTransaction(Btree *p){
 
 #ifndef SQLITE_OMIT_AUTOVACUUM
   pBt->bDoTruncate = 0;
+#endif
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  if( p==db->aDb[0].pBt ) sqlite3ColumnScanClear(db);
 #endif
   if( p->inTrans>TRANS_NONE && db->nVdbeRead>1 ){
     /* If there are other active statements that belong to this database

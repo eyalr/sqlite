@@ -6666,6 +6666,20 @@ case OP_Rewind: {        /* jump0, ncycle */
     assert( pC->eCurType==CURTYPE_BTREE );
     pCrsr = pC->uc.pCursor;
     assert( pCrsr );
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+    if( (db->flags & SQLITE_ColumnScan)!=0 && pOp->opcode==OP_Rewind
+     && pC->isTable && pC->iDb==0 && !pC->isEphemeral
+    ){
+      rc = sqlite3ColumnScan(p, pOp);
+      if( rc==SQLITE_DONE ){
+        /* The result is in the accumulator. Skip the loop and AggFinal. */
+        rc = SQLITE_OK;
+        pOp = &aOp[pOp->p2];
+        goto check_for_interrupt;
+      }
+      if( rc!=SQLITE_OK ) goto abort_due_to_error;
+    }
+#endif
     rc = sqlite3BtreeFirst(pCrsr, &res);
     pC->deferredMoveto = 0;
     pC->cacheStatus = CACHE_STALE;

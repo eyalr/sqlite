@@ -1747,6 +1747,17 @@ struct sqlite3 {
   u64 flags;                    /* flags settable by pragmas. See below */
   i64 lastRowid;                /* ROWID of most recent insert (see above) */
   i64 szMmap;                   /* Default mmap_size setting */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  struct {
+    struct ColumnBlock *pList;  /* One projection of the main read snapshot */
+    Pgno iRoot;                 /* Root page of the cached table */
+    int iX, iY;                 /* Physical column numbers */
+    int nByte;                  /* Bytes of retained blocks */
+    int nBatch;                 /* Number of rows per block */
+    const char *zKernel;        /* Last kernel selected */
+    u32 nBuild, nHit, nStream, nFallback;
+  } colScan;
+#endif
   u32 nSchemaLock;              /* Do not reset the schema when non-zero */
   unsigned int openFlags;       /* Flags passed to sqlite3_vfs.xOpen() */
   int errCode;                  /* Most recent error code (SQLITE_*) */
@@ -1955,6 +1966,10 @@ struct sqlite3 {
 #define SQLITE_AttachCreate   HI(0x00010) /* ATTACH allowed to create new dbs */
 #define SQLITE_AttachWrite    HI(0x00020) /* ATTACH allowed to open for write */
 #define SQLITE_Comments       HI(0x00040) /* Enable SQL comments */
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+# define SQLITE_ColumnScan    HI(0x00080) /* Try packed integer aggregates */
+void sqlite3ColumnScanClear(sqlite3*);
+#endif
 
 /* Flags used only if debugging */
 #ifdef SQLITE_DEBUG

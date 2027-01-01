@@ -73,6 +73,16 @@ set pragma_def {
   ARG:  SQLITE_QueryOnly
   IF:   !defined(SQLITE_OMIT_FLAG_PRAGMAS)
 
+  NAME: column_scan
+  TYPE: FLAG
+  ARG:  SQLITE_ColumnScan
+  IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
+
+  NAME: column_scan_stats
+  FLAG: Result0
+  COLS: builds hits streams fallbacks bytes batch_rows kernel
+  IF:   defined(SQLITE_ENABLE_COLUMN_SCAN) && !defined(SQLITE_OMIT_FLAG_PRAGMAS)
+
   NAME: automatic_index
   TYPE: FLAG
   ARG:  SQLITE_AutoIndex
