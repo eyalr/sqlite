@@ -1199,10 +1199,9 @@ void sqlite3Pragma(
         (int)db->colScan.nColumn, (int)db->colScan.nReuse,
         (int)db->colScan.nPartial,
         (int)s->nPromote, (int)s->nHit, (int)s->nRetire, (int)s->nSkip,
-        s->hot.nByte, s->nsShared, s->nsPair,
-        (int)s->nCheck, (int)s->nReject, s->cost.nBlock,
-        s->cost.nsCopy, s->cost.nsSave, s->cost.nPayback,
-        s->cost.nFuture, s->cost.nPast);
+        s->hot.nByte,
+        /* Keep the retired timing and forecast fields in their old slots. */
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     break;
   }
 #endif
@@ -1219,7 +1218,7 @@ void sqlite3Pragma(
       }
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-      if( (mask & (SQLITE_ColumnShare|SQLITE_ColumnAuto|SQLITE_ColumnCost))!=0
+      if( (mask & (SQLITE_ColumnShare|SQLITE_ColumnAuto))!=0
        && ((db->flags & mask)!=0)!=sqlite3GetBoolean(zRight,0)
       ){
         sqlite3ColumnScanClear(db);

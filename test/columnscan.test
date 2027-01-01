@@ -572,18 +572,17 @@ do_test 7.30 {
 do_execsql_test 7.31 {SELECT count(b) FROM t WHERE h=8} 21848
 do_test 7.32 {lindex [colstats] 17} hit
 
-# The automatic layout starts with shared columns. A nullable projection
-# is packed after eight complete hits, regardless of its filter bound.
+# Reuse the original shared inputs through twelve complete hits. The next
+# use of a nullable pair can drop rows without scanning the table again.
 do_execsql_test 8.0 {
-  PRAGMA column_scan_auto_layout;
   PRAGMA column_scan_shared=OFF;
   PRAGMA column_scan_auto_layout=ON;
   PRAGMA column_scan_auto_layout;
   SELECT sum(b) FROM t WHERE c=3;
-} {0 1 43696}
+} {1 43696}
 do_test 8.1 {
   set base [lindex [colstats] 4]
-  for {set i 4} {$i<12} {incr i} {
+  for {set i 4} {$i<16} {incr i} {
     if {[db one {SELECT sum(b) FROM t WHERE c<$i}]!=43696} {error sum}
   }
   lrange [colstats] 24 28
@@ -595,146 +594,63 @@ do_test 8.3 {
        [expr {[lindex $st 28]>0 && [lindex $st 4]==$base+[lindex $st 28]}]
 } {promote {1 0 0 0} 1}
 do_execsql_test 8.4 {
+  PRAGMA column_scan_cost_aware=ON;
+  PRAGMA column_scan_cost_aware;
   SELECT sum(b) FROM t WHERE c<3;
   SELECT sum(b) FROM t WHERE c=3;
-} {{} 43696}
+} {1 {} 43696}
 do_test 8.5 {
   set st [colstats]
-  list [lindex $st 17] [lindex $st 25]
-} {compact 2}
+  list [llength $st] [lindex $st 17] [lindex $st 25] [lrange $st 29 end]
+} {39 compact 2 {0 0 0 0 0 0 0 0 0 0}}
 
-# A pair can survive two other hits. Three in succession release the
-# derived storage without losing the individual columns.
-do_execsql_test 8.6 {
-  SELECT sum(c) FROM t WHERE b=2;
-  SELECT count(*) FROM t WHERE c=3;
-  SELECT count(b) FROM t WHERE c=3;
-} {65544 32771 21848}
-do_test 8.7 {lindex [colstats] 17} compact
-do_execsql_test 8.8 {
-  SELECT sum(c) FROM t WHERE b=2;
-  SELECT sum(c) FROM t WHERE b=2;
-  SELECT sum(c) FROM t WHERE b=2;
-} {65544 65544 65544}
-do_test 8.9 {
+# A different projection releases only the copy, even on a full hit.
+do_execsql_test 8.6 {SELECT sum(c) FROM t WHERE b=2} 65544
+do_test 8.7 {
   set st [colstats]
   list [lindex $st 17] [lrange $st 24 28] [expr {[lindex $st 4]==$base}]
-} {hit {1 3 1 0 0} 1}
-
-# Dense inputs require a longer streak. The timing comparison may
-# choose either layout, but its result must match the observed medians.
-do_test 8.10 {
-  for {set i 0} {$i<25} {incr i} {
+} {hit {1 2 1 0 0} 1}
+do_test 8.8 {
+  for {set i 0} {$i<50} {incr i} {
     if {[db one {SELECT sum(d) FROM t WHERE c=3}]!=131084} {error sum}
   }
-  lindex [colstats] 24
-} 1
-do_execsql_test 8.11 {SELECT sum(d) FROM t WHERE c=3} 131084
-do_test 8.12 {lindex [colstats] 17} promote
-do_test 8.13 {
-  for {set i 0} {$i<9} {incr i} {
-    if {[db one {SELECT sum(d) FROM t WHERE c=3}]!=131084} {error sum}
-  }
-  set st [colstats]
-  set shared [lindex $st 29]
-  set packed [lindex $st 30]
-  set drop [expr {$shared && $packed && $packed*100>$shared*95}]
-  list [expr {([lindex $st 28]==0)==$drop}] [lindex $st 25]
-} {1 12}
-
-# A miss releases any remaining copy before the next admission.
-do_execsql_test 8.14 {SELECT count(e) FROM t WHERE d=4} 32771
-do_test 8.15 {
-  set st [colstats]
-  list [lindex $st 17] [lrange $st 24 28]
-} {partial {2 12 2 0 0}}
-do_test 8.16 {
+  lrange [colstats] 24 28
+} {1 2 1 0 0}
+do_test 8.9 {
   db eval {PRAGMA shrink_memory}
-  for {set i 0} {$i<11} {incr i} {
+  for {set i 0} {$i<15} {incr i} {
     set v [db eval {SELECT d%3,sum(c) FROM t GROUP BY 1}]
   }
   list $v [lindex [colstats] 17]
 } {{1 98313} compact}
-do_execsql_test 8.17 {
+do_execsql_test 8.10 {
   SELECT sum(d) FROM t WHERE c=3;
   PRAGMA column_scan_auto_layout=OFF;
 } 131084
-do_test 8.18 {
-  set st [colstats]
-  list [lindex $st 4] [lrange $st 28 30]
-} {0 {0 0 0}}
-do_execsql_test 8.19 {SELECT sum(d) FROM t WHERE c=3} 131084
-do_test 8.20 {lindex [colstats] 7} 1
+do_test 8.11 {lindex [colstats] 4} 0
 
-# A new cost-aware run has no history. The estimate is advisory and
-# timing can be unavailable, so allow either decision on the first run.
+# Exercise variable-length payload sizes and one- through nine-byte
+# rowids. Each input width, role and sign must survive decoding.
 do_execsql_test 9.0 {
-  PRAGMA column_scan_cost_aware;
+  CREATE TABLE widths(id INTEGER PRIMARY KEY, x, pad, y, z REAL);
+  INSERT INTO widths VALUES
+     (-9223372036854775808,-2147483648,zeroblob(2),127,1.25),
+     (-1,8388607,zeroblob(1),0,1),
+     (0,-8388608,NULL,1,9.75),
+     (127,32768,zeroblob(2),-129,2),
+     (128,-32768,zeroblob(2),128,3.5),
+     (16384,1,zeroblob(2),2147483647,4),
+     (9223372036854775807,2,zeroblob(2),-2147483648,5);
   PRAGMA column_scan_auto_layout=ON;
-  PRAGMA column_scan_cost_aware=ON;
-  PRAGMA column_scan_cost_aware;
-} {0 1}
-proc costhits {n} {
-  for {set i 0} {$i<$n} {incr i} {
-    if {[db one {SELECT sum(b) FROM t WHERE c=3}]!=43696} {error sum}
-  }
-  return [colstats]
-}
-do_test 9.1 {
-  set st [costhits 10]
-  list [llength $st] [lindex $st 31] [lrange $st 37 38] \
-       [expr {[lindex $st 17] in {cost promote}}]
-} {39 1 {48 0} 1}
-do_test 9.2 {
-  set promoted [expr {[lindex $st 17] eq "promote"}]
-  list [expr {[lindex $st 32]==!$promoted}] \
-       [expr {([lindex $st 28]>0)==$promoted}] \
-       [expr {!$promoted || ([lindex $st 36]>0 && [lindex $st 36]<=48)}]
-} {1 1 1}
-
-# The first run had nine fully cached hits. The next decision has no
-# predicted future hits, so it must veto the copy without sampling.
-do_execsql_test 9.3 {
-  SELECT sum(c) FROM t WHERE b=2;
-  SELECT sum(c) FROM t WHERE b=2;
-  SELECT sum(c) FROM t WHERE b=2;
-} {65544 65544 65544}
-do_test 9.4 {
-  set st [costhits 9]
-  list [lindex $st 17] [lindex $st 28] [lindex $st 31] [lrange $st 33 38]
-} {cost 0 2 {0 0 0 0 0 9}}
-do_test 9.5 {
-  set st [costhits 50]
-  list [lindex $st 17] [lindex $st 31]
-} {hit 2}
-
-# A missing input ends the longer second run. A third run can use it.
-do_execsql_test 9.6 {SELECT sum(d) FROM t WHERE c=3} 131084
-do_test 9.7 {
-  set st [costhits 9]
-  list [lindex $st 31] [lrange $st 37 38]
-} {3 {50 59}}
-do_execsql_test 9.8 {PRAGMA shrink_memory}
-do_test 9.9 {
-  set st [colstats]
-  list [lindex $st 4] [lindex $st 31] [lrange $st 33 38]
-} {0 3 {0 0 0 0 0 0}}
-do_test 9.10 {
-  for {set i 0} {$i<26} {incr i} {
-    if {[db one {SELECT sum(d) FROM t WHERE c=3}]!=131084} {error sum}
-  }
-  lrange [colstats] 37 38
-} {4 0}
-do_test 9.11 {
-  for {set i 0} {$i<11} {incr i} {
-    set v [db eval {SELECT d%3,sum(c) FROM t GROUP BY 1}]
-  }
-  list $v [lrange [colstats] 37 38]
-} {{1 98313} {48 0}}
-do_execsql_test 9.12 {
-  PRAGMA column_scan_cost_aware=OFF;
-  PRAGMA column_scan_cost_aware;
-  PRAGMA column_scan_auto_layout;
-} {0 1}
-do_test 9.13 {lindex [colstats] 4} 0
+  PRAGMA column_scan_adaptive=OFF;
+  SELECT sum(y) FROM widths WHERE x>=-2147483647;
+  SELECT sum(x) FROM widths WHERE y<128;
+  SELECT sum(z) FROM widths WHERE x<0;
+} {-1 -2147450879 14.5}
+do_test 9.1 {lindex [colstats] 17} partial
+do_execsql_test 9.2 {
+  INSERT INTO widths VALUES (1024,10,zeroblob(9000),21,11);
+  SELECT sum(y) FROM widths WHERE x>0;
+} {-109}
+do_test 9.3 {lindex [colstats] 17} fallback
 finish_test

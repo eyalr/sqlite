@@ -5525,6 +5525,32 @@ const void *sqlite3BtreePayloadFetch(BtCursor *pCur, u32 *pAmt){
   return fetchPayload(pCur, pAmt);
 }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+/* Return a complete local table record without decoding its rowid or
+** populating the cursor's cell cache. A NULL result requests fallback. */
+const u8 *sqlite3BtreeColumnRecord(BtCursor *pCur, u32 *pn){
+  MemPage *p = pCur->pPage;
+  const u8 *z = findCell(p,pCur->ix);
+  const u8 *end = p->aDataEnd;
+  int i;
+  u32 n;
+  assert( cursorHoldsMutex(pCur) );
+  assert( pCur->eState==CURSOR_VALID );
+  if( !p->intKeyLeaf || z>=end ) return 0;
+  if( *z>=128 && end-z<9 ) return 0;
+  z += getVarint32(z,n);
+  if( n>p->maxLocal || end-z<=n ) return 0;
+  end -= n;
+  for(i=0; z<end; i++){
+    if( *z++<128 || i==8 ){
+      *pn = n;
+      return z;
+    }
+  }
+  return 0;
+}
+#endif
+
 
 /*
 ** Move the cursor down to a new child page.  The newPgno argument is the

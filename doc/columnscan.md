@@ -66,6 +66,13 @@ to exercise the optimization in those builds.
   double goes to SQLite's compensated SUM code in original row order.
   An unfiltered REAL sum uses a scalar reduction. Empty sums return NULL.
 
+For a rowid table leaf, the scan reads the payload length, skips the
+rowid varint and checks the local page boundary. It leaves the cursor
+cell cache alone. SQLite still advances the cursor and handles page
+transitions. The record decoder locates both fields before reading them.
+It uses SQLite's integer macros for the compact serial types and its
+regular decoder for wide integers and floating-point values.
+
 Only local records with single-byte header length and single-byte serial
 types through the last required column qualify. Missing fields, overflow
 payloads and unsupported encodings restart the interpreter on the original
@@ -135,113 +142,41 @@ shared columns and can keep one additional compact pair per connection.
 It takes precedence over `column_scan_shared`. It works with or without
 `column_scan_adaptive`, which controls admission and SIMD calibration.
 All switches default to OFF. Changing either layout switch clears the
-retained inputs, any derived pair, the reuse history and calibration.
+retained inputs, any derived pair, the repeat count and calibration.
 When automatic selection is disabled, the shared switch determines the
 layout again. Automatic selection does not enable autocommit retention.
 
-### When SQLite tries a compact pair
+### One rule for reusing compact data
 
-Only fully cached inputs count towards a streak. The key includes the
-table root, ordered physical columns, numeric representations, grouping
-mode and divisor. The predicate, bound and aggregate do not affect the
-layout. For example, changing a threshold still counts as another use.
-A column used twice without NULLs in an ordinary aggregate already takes
-only one vector, so it stays shared. A single shared block also stays
-shared.
+Count consecutive full hits for the same projection. The key is the
+table root, ordered column numbers, numeric representations, grouping
+mode and divisor. A new predicate bound can use the same layout. Fills,
+including partial fills, do not count. A different projection releases
+the compact copy and resets the counter. The underlying shared inputs
+stay available under the normal cache policy.
 
-* After eight consecutive hits, try packing on the next hit for nullable
-  inputs, mixed widths and grouped scans. For a dense pair of the same
-  width wait for 24 hits. Starting with an empty cache, these are queries
-  10 and 26 respectively. The first query builds the shared inputs.
-* Copy from the normalized vectors while evaluating that hit. Skip rows
-  with a NULL in either input. Maintain forward order, logical row counts,
-  widened values and the group key range. The copy combines blocks until
-  each compact block is full. The original columns remain available for
-  reversed inputs, new combinations and changes to the grouping expression.
-* Charge the derived blocks to the same per-connection limit. A compact
-  copy cannot evict a shared input. Check the full size in advance for
-  dense pairs and groups. Check the remaining budget at every allocation
-  for all cases. If allocation fails or a copy would exceed the limit,
-  discard the private list, finish the shared scan and suppress another
-  attempt for this streak. An interrupted or unsuccessful scan cannot
-  publish the copy.
+After twelve hits on a grouped projection or one with NULL inputs,
+use the next hit to save a compact copy. Starting with empty columns,
+this is query 14. A dense scalar pair stays shared. The compact copy
+drops masked rows or retains normalized grouping keys and ranges. It
+preserves input order and the logical row count. The decision uses only
+this streak. There are no past-run forecasts or layout timing trials.
 
-### When SQLite returns to shared columns
+The copy is built from the resident inputs during the query. It cannot
+evict a shared column. Each new block is checked against the same byte
+limit as the retained columns. Publish the list only after the scan
+succeeds. If a block allocation fails or the copy exceeds the limit,
+discard the private blocks, complete the shared scan and suppress another
+attempt for this streak. Interrupts propagate without publishing a
+partial result.
 
-On Linux with a usable monotonic clock, compare the median time of the
-last seven shared hits with seven compact hits. Exclude the conversion
-and first two compact hits. The timing covers in-memory execution inside
-the VDBE and excludes SQL preparation, cache lookup and client overhead.
-A compact pair must reduce measured time by at least 5% to stay resident.
-After an unsuccessful timing trial, continue sharing until the candidate
-changes or a miss resets the history. With cost checks off and no clock,
-the streak and memory rules still apply.
+A run ending immediately after the conversion pays for a copy it never
+uses. Fixed shared storage avoids this cost. Fixed pairs can still be
+useful for a small known set of recurring projections.
 
-A different pair using already resident inputs can interrupt the compact
-pair twice. The third consecutive interruption releases the copy. A miss
-requiring any new column releases the copy before admission planning,
-even if the new input later streams. A snapshot change, memory release or
-layout switch also clears it. These normal invalidations do not increment
-the demotion count.
-
-These are heuristics. The comparison measures recurring cost and cannot
-predict whether future queries will recover the conversion cost. A short
-burst may pay to build a copy and never use it. A change in selectivity
-or aggregate can affect the timing comparison. Measure complete sequences
-with representative bind values and compare the two fixed layouts.
-
-### Estimating whether the copy will pay off
-
-Use the following settings for a cost check before automatic conversion.
-
-```sql
-PRAGMA column_scan = ON;
-PRAGMA column_scan_auto_layout = ON;
-PRAGMA column_scan_cost_aware = ON;
-PRAGMA column_scan_cost_aware;       -- expect 1
-```
-
-The cost check is optional. It has no effect on a fixed layout. It works
-with or without SIMD calibration. Turning it on or off clears retained
-inputs, the history and calibration. As before, use an explicit read
-transaction or enable `column_scan_reuse` to retain inputs.
-
-The connection tracks the last completed run for four recently used
-projection keys. A run consists of consecutive full hits, whether shared
-or compact. A miss that needs new inputs ends a run. The next successful
-hit for another key also ends it. The initial fill does not count. Keys
-use the same identity as the compact pair. The history stores no input
-values or borrowed blocks. Releasing the cached snapshot clears it.
-
-The existing promotion threshold still applies. At the candidate hit,
-subtract hits so far, including this one, from the last completed run
-length. Clamp the result at zero. Without history, assume four additional
-hits for dense homogeneous scalar pairs or pairs with a REAL operand,
-and 48 for the other candidates. These are conservative starting
-assumptions for dense and REAL scans. Recorded lengths saturate at 65,535.
-
-With no predicted hits or no usable clock, stay shared. Otherwise sample
-up to seven shared blocks spaced over the input, skipping the final
-possibly short block. For each sample, pack one private block and time
-both layouts on the same rows in alternating order. Use private
-accumulators and the selected kernel. Free the block before sampling
-another. The existing retained-byte limit applies to sample blocks.
-The estimator does not read table pages or change logical scan counts.
-
-Take the median copy time and the median paired reduction saving in
-nanoseconds per input block. Cap the saving at the median whole shared
-scan time per block. Require at least 10% of that time in savings. Divide
-1.5 times the estimated cost by the positive saving and round up. The
-50% margin allows for colder destination pages and larger allocations.
-Proceed only if the predicted remaining hits cover that many scans.
-The ordinary post-conversion trial can still retire the compact copy.
-
-A cost rejection leaves the current scan on shared columns. It does not
-retry until a new streak begins. A sudden change from short to long runs
-can delay an otherwise profitable conversion. The clock measures warm
-blocks and includes timing noise. The estimate cannot guarantee savings.
-A preflight failure also leaves the query on the shared path. The memory
-limit and ordinary error and interrupt handling remain in force.
+For compatibility, `PRAGMA column_scan_cost_aware` accepts and returns
+the legacy setting. It has no effect on V7 execution. The separate
+adaptive planner can still compare available SIMD widths.
 
 ## Adaptive planning
 
@@ -385,40 +320,28 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | column_reuses | Resident columns used by successful shared scans |
 | partial_hits | Shared scans that read one resident and one missing input |
 | promotions | Compact copies completed from shared inputs |
-| compact_hits | Scans served by a derived pair, including timing trials |
+| compact_hits | Scans served by a derived pair |
 | demotions | Derived copies dropped by the layout policy |
 | promotion_skips | Copies abandoned due to the byte cap or allocation failure |
 | compact_bytes | Portion of bytes used by the current compact copy |
-| shared_ns | Median shared scan time at the last promotion, or zero |
-| compact_ns | Median at the end of its compact trial, or zero |
-| cost_checks | Candidate conversions submitted to the estimator |
-| cost_rejects | Completed shared scans where the estimator vetoed conversion |
-| sample_blocks | Blocks timed in the latest cost check |
-| copy_ns | Median sample copy cost per block in nanoseconds |
-| saving_ns | Estimated saving per input block, possibly negative |
-| break_even | Additional hits to cover the adjusted cost, or 0 if unknown |
-| forecast | Predicted remaining full hits at the latest check |
-| prior_hits | Previous completed hit count for that key, or 0 if unknown |
+| shared_ns through prior_hits | Ten legacy fields, always zero |
 
-The first 31 fields retain their original order. A shared input used in
-both roles is counted once per query. A partial fill increments builds,
+All 39 fields retain their original order. The final ten are shared_ns,
+compact_ns, cost_checks, cost_rejects, sample_blocks, copy_ns, saving_ns,
+break_even, forecast and prior_hits.
+
+A shared input used in both roles is counted once per query.
+A partial fill increments builds,
 column_builds, column_reuses and partial_hits. A deferred scan that uses
 the pair path does not count as a partial hit. A promotion counts as a
 shared hit. A compact hit increments hits and compact_hits. It does
 not increment column_reuses. The derived copy occupies no column slot.
-Snapshot invalidation resets both layout medians. A demotion retains
-the most recent timings until invalidation or the next promotion.
+A change of projection increments demotions if it releases a compact
+copy. Normal cache invalidations do not count as demotions.
 
-The last six fields describe the latest cost check until cache release.
-A zero sample count can indicate a zero forecast, an unavailable clock
-or a failed first sample. The check count includes attempts interrupted
-before a decision. A cost rejection is separate from a failed full copy.
-
-The decision is
-`size`, `rejected`, `negative`, `budget`, `deferred`, `stream`, `build`,
-`partial`, `hit`, `promote`, `compact`, `retire`, `cost`, `skip`, `fallback`, `empty`
-or `error`. The retire decision records the compact hit that failed the
-timing comparison. A query that never matches a scan leaves the
+Possible decisions include `size`, `rejected`, `negative`, `budget`,
+`deferred`, `stream`, `build`, `partial`, `hit`, `promote`, `compact`,
+`skip`, `fallback`, `empty` and `error`. An ineligible query leaves the
 previous decision in place. A probe rejection is separate from a fallback
 after packing has started.
 
@@ -454,8 +377,7 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./stock-bench layout.db stock 2 layout > stock-trace.csv
 ./modified-bench layout.db shared 2 layout > shared-trace.csv
 ./modified-bench layout.db auto 2 layout > auto-trace.csv
-./modified-bench layout.db cost 2 layout > cost-trace.csv
-./modified-bench layout.db cost 2 history > cost-history.csv
+./modified-bench layout.db auto 2 history > auto-history.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -487,7 +409,8 @@ for repeated grouped sums. Each row includes a one-based step number
 within the transaction. The trace records per-query times, including the
 fill and conversion. Counter snapshots occur outside the timer. The
 `auto` setting enables automatic layout selection and adaptive planning.
-The `cost` setting adds the cost check. The `history` subset alternates
+The `cost` setting is for benchmarking the older V6 build. In V7 it
+has the same effect as `auto`. The `history` subset alternates
 sparse and dense runs, including short bursts and changing run lengths.
 It also varies predicate selectivity on the nullable column.
 

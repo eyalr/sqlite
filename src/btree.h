@@ -338,6 +338,9 @@ void sqlite3BtreeCursorUnpin(BtCursor*);
 i64 sqlite3BtreeOffset(BtCursor*);
 int sqlite3BtreePayload(BtCursor*, u32 offset, u32 amt, void*);
 const void *sqlite3BtreePayloadFetch(BtCursor*, u32 *pAmt);
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+const u8 *sqlite3BtreeColumnRecord(BtCursor*,u32*);
+#endif
 u32 sqlite3BtreePayloadSize(BtCursor*);
 sqlite3_int64 sqlite3BtreeMaxRecordSize(BtCursor*);
 
