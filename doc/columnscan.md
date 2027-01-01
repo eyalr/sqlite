@@ -208,11 +208,54 @@ SELECT sum(y) FROM t WHERE x < 100;
 SELECT sum(y) FILTER (WHERE x >= 200) FROM t;
 ```
 
-The VDBE still requires the original loop shape. Ordered or clustered
-values often give a conclusive decision. If nearly every block spans
-the bound, checking the range adds work. Summaries share the lifetime
-and memory limit of the cached values. Logical scan counts, row limits
-and interrupt checks still include blocks skipped by the kernels.
+Ordered or clustered values often give a conclusive decision. If nearly
+every block spans the bound, checking the range adds work. Summaries share
+the lifetime and memory limit of the cached values. Logical scan counts,
+row limits and interrupt checks still include blocks skipped by the kernels.
+
+## Multiple filtered aggregates
+
+Up to eight aggregate steps can share the same scan. Use a separate
+FILTER on each aggregate. For example, prepare this statement once
+and change the four integer bounds on each execution.
+
+```sql
+SELECT sum(y)   FILTER (WHERE x < ?1),
+       sum(y)   FILTER (WHERE x < ?2),
+       count(y) FILTER (WHERE x < ?3),
+       sum(y)   FILTER (WHERE x < ?4)
+FROM t;
+```
+
+Each step must read the same filter and argument columns with the same
+affinities. COUNT(*) uses the filter column as its argument. It can
+share with SUM(x) for a filter on x. Mixing it with SUM(y) would discard
+rows where y is NULL and therefore requires ordinary execution. SQLite
+can merge duplicate steps before this check.
+
+The VDBE checks the entire loop, including the jump on a failed comparison,
+the aggregate function and its matching finalizer. If any term fails,
+run the original program. A common WHERE on multiple aggregates, DISTINCT,
+a different argument or an extra expression can prevent recognition.
+All results remain private until every block has succeeded. The builds,
+hits and streams counters count scans, regardless of the number of results.
+
+For each block, first apply the summary to each comparison independently
+when available. Run the remaining terms on the resident data. A block can
+resolve every term, a subset, or none. This works with both layouts and
+with streaming, scalar, AVX2 and AVX-512F execution. Each REAL sum still
+receives the selected values in row order.
+
+For normalized integer less-than tests with a shared 16-bit addend,
+AVX-512F can reuse each load across groups of eight, four or two terms.
+Each signed 32-bit lane holds 256 times the sum plus the count. A selected
+row adds 256 times its signed value plus one. At most 255 rows may
+contribute to a lane, so the low eight bits never carry into the sum.
+The other 24 bits hold any sum from -8,355,840 through 8,355,585.
+Extract both fields before reducing the lanes. A partial vector uses
+the scalar loop. Blocks with 256 or more full vectors, wider addends,
+REALs and other comparisons use the existing kernels. No extra copy
+of the stored values or change to the cache key is needed.
 
 ## Exact packed group totals
 

@@ -646,7 +646,7 @@ int sqlite3VdbeIdxKeyCompare(sqlite3*,VdbeCursor*,UnpackedRecord*,int*);
 int sqlite3VdbeIdxRowid(sqlite3*, BtCursor*, i64*);
 int sqlite3VdbeExec(Vdbe*);
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-int sqlite3ColumnScan(Vdbe*,Op*);
+int sqlite3ColumnScan(Vdbe*,Op*,int*);
 int sqlite3ColumnGroupRow(Vdbe*,Op*);
 #endif
 #if !defined(SQLITE_OMIT_EXPLAIN) || defined(SQLITE_ENABLE_BYTECODE_VTAB)

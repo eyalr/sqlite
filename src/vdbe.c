@@ -6679,14 +6679,16 @@ case OP_Rewind: {        /* jump0, ncycle */
     if( (db->flags & SQLITE_ColumnScan)!=0 && pOp->opcode==OP_Rewind
      && pC->isTable && pC->iDb==0 && !pC->isEphemeral
     ){
-      rc = sqlite3ColumnScan(p, pOp);
+      int nFinal = 0;
+      rc = sqlite3ColumnScan(p, pOp, &nFinal);
       if( rc==SQLITE_DONE ){
         /* Skip the scan and AggFinal, or enter the group output loop. */
         rc = SQLITE_OK;
         if( pC->pGroups ){
           pOp = &aOp[sqlite3ColumnGroupRow(p,pOp)-1];
         }else{
-          pOp = &aOp[pOp->p2];
+          assert( nFinal>0 );
+          pOp = &aOp[pOp->p2+nFinal-1];
         }
         goto check_for_interrupt;
       }
