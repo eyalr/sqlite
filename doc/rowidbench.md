@@ -104,6 +104,35 @@ wide and nullable addends and a mix of inequalities and equality.
 `late_text9` places text near the end of a column so a scan that
 started successfully must discard its private results.
 
+## Group cardinality and spacing
+
+```sh
+python3 "$SRC/tool/groupbench.py" --cpu 4 --stock stock/libsql.so \
+  --prior prior/libsql.so --current current/libsql.so results
+python3 "$SRC/tool/groupbench.py" --report results
+```
+
+The grouping runner uses the scan suite's connection settings, six
+engine orders and timing method. It projects 32,768 rows into the same
+two physical columns for each case. After clearing retained data, warm
+the input with an ordinary expression scan inside a read transaction.
+Measure a first GROUP BY and four repeats. The timer includes preparing
+SQL and formatting every output row. Compare the complete ordered text
+with stock on every call. The raw CSV stores a digest in the rows field,
+the number of output groups and retained bytes after each call. Retained
+bytes exclude the active cursor and temporary workspace.
+
+Sixteen cases vary the number of groups from one to one per input row.
+Compare these with a late 33rd group, two keys at opposite signed
+extremes, 257 keys spaced by 2^20, 512 keys chosen to start probing
+in the same slot throughout growth, a skewed distribution, a signed
+remainder with SUM of the original key, COUNT(*) and a late text key.
+This last case measures the cost of a failed speculative scan. The
+shared [report code](../tool/scanlimits.py) computes the median first
+call and median of the four-call averages over 12 rounds. The wins
+column counts rounds where the current build took less time than the
+prior one.
+
 ## Internal batching and manual splitting
 
 ```sh
@@ -187,3 +216,64 @@ The largest initial loss was an 11.4% slowdown on six primed projections
 over a million rows. In 24 additional paired rounds the median loss
 was 2.9%. The first call with nine sums and a late type change remains
 a specific risk for workloads that often fall back.
+
+## V27 measurements
+
+V27 groups by full signed integer keys. The following medians are in
+milliseconds on 32,768 rows with the same stock revision, host model,
+compiler and connection settings as above. The prior engine is V26 at
+`3c8803a0ab987c85c5d65d2a3977027f9defbcba`. Grouping uses portable
+integer operations. The first call includes building the projection.
+Repeats reuse it in the same transaction when eligible.
+
+| Keys | Stock first | V26 first | V27 first | Stock repeat | V26 repeat | V27 repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 consecutive | 3.786 | 0.317 | 0.351 | 3.697 | 0.0065 | 0.0062 |
+| 2 signed extremes | 4.013 | 4.076 | 0.242 | 4.049 | 4.089 | 0.0059 |
+| 32 | 4.300 | 0.357 | 0.380 | 4.317 | 0.0116 | 0.0099 |
+| 33 | 4.356 | 4.430 | 0.410 | 4.353 | 4.345 | 0.0106 |
+| Late 33rd | 4.123 | 4.486 | 0.411 | 4.118 | 4.159 | 0.0104 |
+| 257 | 5.236 | 5.074 | 0.434 | 5.190 | 5.080 | 0.0391 |
+| 512 colliding starts | 4.648 | 4.746 | 0.522 | 4.690 | 4.725 | 0.0733 |
+| 4,096 | 5.306 | 5.240 | 0.997 | 5.343 | 5.217 | 0.517 |
+| 32,768 | 10.988 | 11.077 | 5.067 | 11.180 | 11.120 | 4.050 |
+| Late text | 5.918 | 6.094 | 6.251 | 5.877 | 5.792 | 5.956 |
+
+All 4,320 ordered SQL results agreed. V27 finished sooner in every
+round of both phases for the 17 integer cases outside V26's range
+or divisor limit. With one key per row, the cost of returning all
+32,768 rows remains even on a hit. With a late text key, the failed
+scan adds work before the ordinary sorter runs.
+
+For the six dense cases that V26 could already group directly, the
+first call took 6.4% to 21.9% longer on V27, with a median increase
+of 12.4%. Five of the six repeat medians improved. With 32 groups
+retained storage fell from 4,736 to 568 bytes. The separate 22-case
+scan suite also saw a first-call regression at 32 groups, from 0.300
+to 0.325 ms, and an improvement on a late 33rd group, from 4.323
+to 0.382 ms. The gains depend on the number and spacing of keys and
+how often a projection can be reused.
+
+The broader 128-workload suite matched all 42,932 records. V27 took
+less time than V26 on 64 workloads. The median change across workloads
+was under 0.01%. The rowid suite matched 6,144 transactions. Median
+time saved across its 32 second passes was 0.98% versus V26.
+
+To check the small-group cost, run the [kernels subset](columnscan.md#reproduction)
+on create-layout fixtures with 65,537 and 131,071 rows. Alternate V26
+and V27 execution order across 32 paired trials at each size. Each
+of 14 grouped queries uses a prepared statement and runs 32 times in
+one transaction. Compute the median time for each phase per workload,
+then take the median of the percentage changes across workloads.
+
+| Rows | First call | Next 31 calls together | All 32 calls |
+| ---: | ---: | ---: | ---: |
+| 65,537 | 16.3% longer | 43.4% shorter | 10.3% longer |
+| 131,071 | 18.6% longer | 58.1% shorter | 11.7% longer |
+
+These measurements cover divisors 1 through 32 on the existing
+benchmark grid. They show that faster replay alone may not recover
+the cost of the new accumulator. For example, at 65,537 rows, the
+four-group COUNT(*) query took 0.560 ms on V26 and 0.617 ms on V27
+over 32 calls. All 90,112 measured numeric and grouped executions
+matched their stock traces.

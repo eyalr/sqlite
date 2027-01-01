@@ -303,7 +303,7 @@ do_execsql_test 4.20 {
   INSERT INTO g VALUES(-2147483648,-1);
   SELECT k,sum(v) FROM g GROUP BY k;
 } {2147483616 13 2147483647 12 -2147483648 -1 2147483616 13 2147483647 12}
-do_test 4.21 {expr {[lindex [colstats] 9]==$ng+1}} 1
+do_test 4.21 {expr {[lindex [colstats] 9]==$ng+2}} 1
 
 # Adaptive planning is an additional opt-in. The first 11 statistics
 # retain their original meaning. Check decisions on a fresh connection.
@@ -357,7 +357,7 @@ do_test 4.39 {
 do_execsql_test 4.40 {
   SELECT f,count(*) FROM sample GROUP BY f;
 } {1 32768 1000 1}
-do_test 4.41 {lindex [colstats] 17} rejected
+do_test 4.41 {lindex [colstats] 17} build
 
 # Correcting the input invalidates the negative entries. Fill four
 # slots, stream a fifth projection once, and admit it on the next miss.
@@ -723,7 +723,7 @@ do_execsql_test 10.2 {
 } {128 129 2944}
 
 # A later block can widen a group range. Preserve zero sums, gaps and
-# signs. Refuse keys 32 apart even if they occur in different blocks.
+# signs. Keys 32 apart must remain distinct across blocks.
 do_execsql_test 11.0 {
   CREATE TABLE buckets(k INT, v INT);
   INSERT INTO buckets SELECT i%4-2, 0 FROM lanes;
@@ -738,7 +738,7 @@ do_execsql_test 11.3 {
   INSERT INTO buckets VALUES(16,42);
   SELECT k,sum(v) FROM buckets GROUP BY k ORDER BY k;
 } {-16 0 -2 0 -1 0 0 0 1 0 15 6 16 42}
-do_test 11.4 {lindex [colstats] 17} fallback
+do_test 11.4 {lindex [colstats] 17} build
 # A single leaf may span many output blocks. Conversely, one block
 # may need cells from many different leaves and multiple parent pages.
 foreach pagesize {512 65536} {
@@ -908,8 +908,8 @@ foreach q {
 }
 do_execsql_test 14.5 {COMMIT; PRAGMA integrity_check} ok
 
-# The low 16 bits count rows, including when every biased addend
-# is zero. The high field can absorb a full block of INT_MAX.
+# Keep one total per distinct key even across many blocks. Check both
+# extremes of the signed input range.
 db close
 sqlite3 db :memory:
 do_execsql_test 15.0 {
@@ -925,10 +925,8 @@ do_execsql_test 15.0 {
 } {31 -35184372088832 31 35184372072448}
 do_test 15.1 {
   set st [colstats]
-  set n [lindex $st 5]
-  set blocks [expr {(16384+$n-1)/$n}]
   set size [lindex $st 4]
-  list [lindex $st 7] [expr {$size>=2*256*$blocks && $size<=2*296*$blocks}]
+  list [lindex $st 7] [expr {$size>0 && $size<256}]
 } {2 1}
 
 # COUNT(*) and SUM of the original key share a block, even when
@@ -950,16 +948,15 @@ do_execsql_test 15.6 {
 } {0 0 31 -35184372088832}
 do_test 15.7 {lindex [colstats] 17} stream
 
-# The first and last keys collide in the low five bits. Nothing
-# from the speculative scan may be published, even on a cache miss.
+# The first and last keys collide in the low five bits. Retain both.
 do_execsql_test 15.8 {
   INSERT INTO packed VALUES(-1,17,0);
   BEGIN;
   SELECT k,sum(lo) FROM packed GROUP BY 1;
 } {-1 17 0 0 31 -35184372088832}
 do_test 15.9 {
-  list [lindex [colstats] 17] [lindex [colstats] 4]
-} {fallback 0}
+  list [lindex [colstats] 17] [expr {[lindex [colstats] 4]>0}]
+} {build 1}
 do_execsql_test 15.10 {
   COMMIT;
   DELETE FROM packed WHERE k=-1;
@@ -974,6 +971,67 @@ do_execsql_test 15.12 {
 } {0 0 1 35184372072448}
 do_test 15.13 {lindex [colstats] 17} hit
 do_execsql_test 15.14 {COMMIT; PRAGMA integrity_check} ok
+
+# Force several growth steps. Test both signed extremes, keys with the
+# same low bits, and positive divisors beyond the old range restriction.
+do_execsql_test 15.15 {
+  CREATE TABLE dispersed(k INTEGER,v INTEGER);
+  WITH RECURSIVE s(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM s WHERE i<8194
+  ) INSERT INTO dispersed SELECT ((i*31)%1025-512)*65536,
+      CASE WHEN i%2 THEN 2147483647 ELSE -2147483648 END FROM s;
+  INSERT INTO dispersed VALUES(-2147483648,3),(2147483647,-5);
+} {}
+foreach shared {0 1} {
+  db eval "PRAGMA column_scan_shared=$shared"
+  set i 0
+  foreach key {k k%33 k%257 k%65537 k%2147483647} {
+    foreach fn {sum(v) sum(k) count(*)} {
+      incr i
+      do_test 15.16.$shared.$i {
+        set sql "SELECT $key,$fn FROM dispersed GROUP BY 1 ORDER BY 1"
+        db eval {PRAGMA column_scan=OFF}
+        set ref [db eval $sql]
+        db eval {PRAGMA column_scan=ON; BEGIN}
+        set first [db eval $sql]
+        set again [db eval $sql]
+        set how [lindex [colstats] 17]
+        db eval COMMIT
+        set stream [db eval $sql]
+        list [expr {$ref eq $first && $ref eq $again && $ref eq $stream}] \
+             $how [lindex [colstats] 17]
+      } {1 hit stream}
+    }
+  }
+}
+
+# A cache hit must own its remaining rows across a nested cache flush.
+do_test 15.17 {
+  db eval {PRAGMA column_scan_shared=OFF; BEGIN}
+  set sql {SELECT k,sum(v) AS s FROM dispersed GROUP BY 1}
+  set ref [db eval $sql]
+  set rows {}
+  db eval $sql {
+    if {$rows eq {}} {db eval {PRAGMA shrink_memory}}
+    lappend rows $k $s
+  }
+  set bytes [lindex [colstats] 4]
+  db eval COMMIT
+  list [llength $rows] [expr {$rows eq $ref}] $bytes
+} {2054 1 0}
+
+# Grow after a long prefix and then encounter an unsupported value.
+# The ordinary sorter must see every row after the restart.
+do_test 15.18 {
+  db eval {INSERT INTO dispersed VALUES(8,'bad'); PRAGMA column_scan=OFF}
+  set ref [db eval $sql]
+  db eval {PRAGMA column_scan=ON; BEGIN}
+  set first [db eval $sql]
+  set how [lindex [colstats] 17]
+  set again [db eval $sql]
+  db eval {COMMIT; PRAGMA column_scan_shared=ON}
+  list [expr {$ref eq $first && $ref eq $again}] $how
+} {1 fallback}
 
 # Reuse the same blocks with different comparisons. Include constant
 # runs, a gap inside a range, independent NULLs and a short last block.

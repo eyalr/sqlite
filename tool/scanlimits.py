@@ -146,7 +146,7 @@ def run(args, raw):
         db.close()
 
 
-def report(raw, dest):
+def report(raw, dest, cases=CASES):
     data = {}
     results = {}
     with raw.open() as f:
@@ -158,13 +158,13 @@ def report(raw, dest):
             if entry in data or int(row["ns"]) <= 0:
                 raise ValueError(entry)
             data[entry] = row
-    rounds, extra = divmod(len(data), len(CASES)*5*len(ENGINES))
+    rounds, extra = divmod(len(data), len(cases)*5*len(ENGINES))
     if not rounds or extra:
         raise ValueError("incomplete run")
     with dest.open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow("case phase stock_ms prior_ms current_ms stock_over_current wins_prior rounds last_decision".split())
-        for name in CASES:
+        for name in cases:
             for phase, calls in (("first", [0]), ("repeat", range(1, 5))):
                 sets = [[sum(int(data[name, i, k, e]["ns"]) for k in calls)
                          / len(calls) for i in range(rounds)] for e in ENGINES]
@@ -174,7 +174,7 @@ def report(raw, dest):
                                  round(med[0]/med[2], 3),
                                  sum(x < y for x, y in zip(sets[2], sets[1])),
                                  rounds, "/".join(sorted(tags))])
-    print(f"{len(data)} SQL results checked across {len(CASES)} cases")
+    print(f"{len(data)} SQL results checked across {len(cases)} cases")
 
 
 if __name__ == "__main__":
