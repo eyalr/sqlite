@@ -92,8 +92,22 @@ both requested fields before reading them.
 At the start of each block, check whether either input needs REAL
 affinity. In the integer case the decoder receives constant zero REAL
 flags so the compiler can remove the conversions and double stores.
-Both cases use the same record parser. No row determines the types
-or offsets of subsequent rows.
+Both cases use the same record parser.
+
+V19 remembers one validated integer layout until the end of the block.
+The header length and all serial types through the last requested field
+must fit in eight bytes. Compare those bytes exactly after checking that
+the current record contains at least eight bytes. Ignore trailing bytes
+using a mask in memory order. Both requested integers must occupy one
+to four bytes each. A match reuses the field ends and sign bits only
+after checking the record covers both fields. If the last field ends
+the header, the payload must end at that field as well.
+
+Other records use the normal full header walk through the last requested
+field. This includes changes to the length of any preceding field,
+NULLs and integer constants encoded without data bytes. The temporary
+layout holds no page pointers or values. It does not change the column
+cache or the checks that invalidate it on a write.
 
 For an integer stored in one to four bytes, read a big-endian word
 ending at the last byte of the field. The first data byte has at

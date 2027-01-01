@@ -1237,4 +1237,39 @@ foreach {fn bound} {sum 1 count 1 sum 2 count 2 sum 9 count 9 sum 15 count 15} {
     list [expr {$ref eq $first && $ref eq $again}] $decision
   } {1 hit}
 }
+
+# Change field sizes both before and between the requested columns.
+# Include a seven-field prefix, the next field, and a shorter record.
+do_execsql_test 21.0 {
+  CREATE TABLE shapes(a,b,c,d,e,f,g,h);
+  WITH RECURSIVE gen(i) AS (
+    VALUES(0) UNION ALL SELECT i+1 FROM gen WHERE i<3*$n+20
+  ) INSERT INTO shapes SELECT
+    zeroblob((i/11)%5),
+    CASE i%31 WHEN 0 THEN NULL WHEN 1 THEN 0 WHEN 2 THEN 1
+        WHEN 3 THEN -128 WHEN 4 THEN -32768 ELSE -8388608+i END,
+    0, 1, zeroblob((i/5)%7), 0,
+    CASE i%17 WHEN 0 THEN NULL WHEN 1 THEN 127 WHEN 2 THEN 32767
+         WHEN 3 THEN 8388607 ELSE 2147483647-i END, i%41
+    FROM gen;
+  CREATE TABLE sizes(a,b);
+  INSERT INTO sizes VALUES(128,-8388609),(129,-8388610),(0,1),
+    (128,8388608),(-1000,2147483647),(NULL,1),(128,-2147483648);
+} {}
+foreach shared {0 1} {
+  db eval "PRAGMA column_scan_shared=$shared"
+  foreach {t x y} {shapes b g shapes g b shapes g g shapes b h sizes a b} {
+    do_test 21.1.$shared.$t.$x.$y {
+      set sql "SELECT sum($y) FROM $t WHERE $x<2147483647"
+      db eval {PRAGMA column_scan=OFF}
+      set ref [db eval $sql]
+      db eval {PRAGMA column_scan=ON; BEGIN}
+      set first [db eval $sql]
+      set second [db eval $sql]
+      set decision [lindex [colstats] 17]
+      db eval COMMIT
+      list [expr {$ref eq $first && $ref eq $second}] $decision
+    } {1 hit}
+  }
+}
 finish_test

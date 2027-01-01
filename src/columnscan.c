@@ -800,6 +800,16 @@ static int columnMatch(Vdbe *v, Op *r, ColumnQuery *q){
 }
 
 /*
+** Read the word ending with this integer. Even the first field follows
+** at least two header bytes and the rowid. Discard the leading bytes
+** before sign extension.
+*/
+static SQLITE_INLINE int columnInteger(const u8 *end, u32 sign){
+  u32 bits = sqlite3Get4byte(end-4);
+  return (int)((bits & (sign-1)) - (bits & sign));
+}
+
+/*
 ** Read a numeric field directly into its native vector width. Use
 ** SQLite's general decoder for wide integers and floating point.
 */
@@ -809,12 +819,7 @@ static SQLITE_INLINE int columnRead(
   int x;
   assert( t>=0 && t<=9 );
   if( (u32)t-1<4 ){
-    /* Read the word ending with this integer. Even the first field
-    ** follows at least two header bytes and the rowid. Discard the
-    ** leading bytes before sign extension. */
-    u32 sign = 1u<<(8*t-1);
-    u32 bits = sqlite3Get4byte(z+t-4);
-    x = (int)((bits & (sign-1)) - (bits & sign));
+    x = columnInteger(z+t,1u<<(8*t-1));
   }else if( t==0 || t>=8 ){
     x = t==9;
   }else{
@@ -894,13 +899,28 @@ static SQLITE_INLINE void columnGroupAdd(
 }
 
 /*
+** Reuse the ending offsets and sign bits of two ordinary integers
+** when the header through the last requested field matches exactly.
+** Still check the payload length for every row. If the last field
+** ends the record, the minimum and maximum lengths are equal.
+** The mask selects the header length and every serial type
+** through both fields. A zero mask disables reuse.
+*/
+typedef struct ColumnHeader ColumnHeader;
+struct ColumnHeader {
+  u64 mask, key;
+  u32 nMin, nMax;
+  u32 endX, endY, signX, signY;
+};
+
+/*
 ** Locate both fields before decoding either one. All accepted header
 ** entries are single bytes. Their combined length fits in a u32, so
 ** checking the final offset bounds every earlier field as well.
 */
 static SQLITE_INLINE int columnDecode(
   const u8 *z, u32 n, ColumnQuery *q, ColumnBlock *b, int nBatch,
-  ColumnBlock *b2, int row, int flags
+  ColumnBlock *b2, int row, int flags, ColumnHeader *p
 ){
   u32 local, off, hdr, first;
   int x = q->iX, y = q->iY;
@@ -909,7 +929,18 @@ static SQLITE_INLINE int columnDecode(
   int i, last = MAX(x,y);
   int tx, ty;
   ColumnValue a, d;
+  u64 key = 0;
 
+  if( !flags && p && n>=8 && p->mask ){
+    memcpy(&key,z,8);
+    key &= p->mask;
+    if( key==p->key && n>=p->nMin && n<=p->nMax ){
+      a.i = columnInteger(z+p->endX,p->signX);
+      d.i = columnInteger(z+p->endY,p->signY);
+      tx = ty = 1;  /* Both fields are non-NULL. */
+      goto store;
+    }
+  }
   hdr = off = z[0];
   if( hdr>=128 || hdr>n || last+1>=(int)hdr ) return 0;
   for(i=0; i<MIN(x,y); i++){
@@ -933,6 +964,16 @@ static SQLITE_INLINE int columnDecode(
   }else if( !columnRead(z+(y<x ? first : off),ty,ry,&d) ){
     return 0;
   }
+  if( !flags && key && (u32)tx-1<4 && (u32)ty-1<4 ){
+    p->key = key;
+    p->nMin = local;
+    p->nMax = last+2==(int)hdr ? local : 0xffffffff;
+    p->endX = (x<y ? first : off) + tx;
+    p->endY = (y<x ? first : off) + ty;
+    p->signX = 1u<<(8*tx-1);
+    p->signY = 1u<<(8*ty-1);
+  }
+store:
   if( b2 ){
     columnPut(b,rx,nBatch,row,tx,a);
     if( x!=y ) columnPut(b2,ry,nBatch,row,ty,d);
@@ -963,6 +1004,9 @@ static SQLITE_INLINE int columnFill(
   ColumnBlock *b2, int *pRc, int flags
 ){
   int rc;
+  int last = MAX(q->iX,q->iY);
+  ColumnHeader plan = {0};
+  if( !flags && (u32)last<7 ) memset(&plan.mask,0xff,last+2);
   do{
     BtColumnPage page;
     int n = sqlite3BtreeColumnPage(c,&page);
@@ -977,7 +1021,7 @@ static SQLITE_INLINE int columnFill(
     for(i=0; i<n; i++){
       u32 size;
       const u8 *z = columnRecord(&page,page.aCell+2*i,&size);
-      if( !z || !columnDecode(z,size,q,b,nBatch,b2,b->nRow+i,flags) ){
+      if( !z || !columnDecode(z,size,q,b,nBatch,b2,b->nRow+i,flags,&plan) ){
         return 0;
       }
     }
@@ -1009,7 +1053,7 @@ static int columnSample(BtCursor *c, ColumnQuery *q, ColumnBlock *b){
   u32 n;
   if( !sqlite3BtreeColumnPage(c,&page) ) return 0;
   z = columnRecord(&page,page.aCell,&n);
-  return z && columnDecode(z,n,q,b,0,0,0,q->flags);
+  return z && columnDecode(z,n,q,b,0,0,0,q->flags,0);
 }
 
 /*
