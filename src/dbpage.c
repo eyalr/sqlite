@@ -441,6 +441,10 @@ static int dbpageUpdate(
     goto update_fail;
   }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  /* A raw page write bypasses the table cursors. */
+  if( iDb==0 ) sqlite3ColumnScanClear(pTab->db);
+#endif
   pPager = sqlite3BtreePager(pBt);
   rc = sqlite3PagerGet(pPager, pgno, (DbPage**)&pDbPage, 0);
   if( rc==SQLITE_OK ){

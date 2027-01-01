@@ -2955,18 +2955,25 @@ static void freeTempSpace(BtShared *pBt){
   }
 }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+/* Only the main database has retained columns. A standalone B-tree
+** can have no database array. */
+static void btreeInvalidateColumns(Btree *p, Pgno iRoot){
+  if( p->db->aDb && p==p->db->aDb[0].pBt ){
+    sqlite3ColumnScanInvalidate(p->db,iRoot);
+  }
+}
+#else
+# define btreeInvalidateColumns(P,R)
+#endif
+
 /*
 ** Close an open database and invalidate all cursors.
 */
 int sqlite3BtreeClose(Btree *p){
   BtShared *pBt = p->pBt;
 
-#ifdef SQLITE_ENABLE_COLUMN_SCAN
-  /* A standalone B-tree can have no database array. */
-  if( p->db->aDb && p==p->db->aDb[0].pBt ){
-    sqlite3ColumnScanClear(p->db);
-  }
-#endif
+  btreeInvalidateColumns(p,0);
 
   /* Close all cursors opened via this handle.  */
   assert( sqlite3_mutex_held(p->db->mutex) );
@@ -3611,6 +3618,12 @@ int sqlite3BtreeNewDb(Btree *p){
   return rc;
 }
 
+/* Local commits increment the pager version and decrement iBDataVersion.
+** A change to the sum requires a fresh snapshot of the database. */
+static u32 btreeDataVersion(Btree *p){
+  return sqlite3PagerDataVersion(p->pBt->pPager) + p->iBDataVersion;
+}
+
 /*
 ** Attempt to start a new transaction. A write-transaction
 ** is started if the second argument is nonzero, otherwise a read-
@@ -3809,10 +3822,12 @@ static SQLITE_NOINLINE int btreeBeginTrans(
     }
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
     /* The pager has checked the file header or opened the WAL snapshot.
-    ** Discard projections whenever it invalidates its own cached pages. */
+    ** Only local writes can identify the affected table roots. */
     if( p->db->aDb && p==p->db->aDb[0].pBt ){
-      u32 v = sqlite3PagerDataVersion(pBt->pPager);
-      if( wrflag || v!=p->db->colScan.iVersion ){
+      u32 v = btreeDataVersion(p);
+      if( v!=p->db->colScan.iVersion
+       || (wrflag && (p->db->flags & SQLITE_ColumnReuse)==0)
+      ){
         sqlite3ColumnScanClear(p->db);
         p->db->colScan.iVersion = v;
       }
@@ -4476,9 +4491,12 @@ int sqlite3BtreeCommitPhaseTwo(Btree *p, int bCleanup){
     assert( pBt->inTransaction==TRANS_WRITE );
     assert( pBt->nTransaction>0 );
     rc = sqlite3PagerCommitPhaseTwo(pBt->pPager);
-    if( rc!=SQLITE_OK && bCleanup==0 ){
-      sqlite3BtreeLeave(p);
-      return rc;
+    if( rc!=SQLITE_OK ){
+      btreeInvalidateColumns(p,0);
+      if( bCleanup==0 ){
+        sqlite3BtreeLeave(p);
+        return rc;
+      }
     }
     p->iBDataVersion--;  /* Compensate for pPager->iDataVersion++; */
     pBt->inTransaction = TRANS_READ;
@@ -4620,6 +4638,7 @@ int sqlite3BtreeRollback(Btree *p, int tripCode, int writeOnly){
     int rc2;
 
     assert( TRANS_WRITE==pBt->inTransaction );
+    btreeInvalidateColumns(p,0);
     rc2 = sqlite3PagerRollback(pBt->pPager);
     if( rc2!=SQLITE_OK ){
       rc = rc2;
@@ -4821,6 +4840,8 @@ static int btreeCursor(
   pCur->pNext = pBt->pCursor;
   pBt->pCursor = pCur;
   if( wrFlag ){
+    /* Invalidate once per writable cursor, including incremental BLOBs. */
+    btreeInvalidateColumns(p,iTable);
     pCur->curFlags |= BTCF_WriteFlag;
     pCur->curPagerFlags = 0;
     if( pBt->pTmpSpace==0 ) return allocateTempSpace(pBt);
@@ -10519,6 +10540,8 @@ int sqlite3BtreeClearTable(Btree *p, int iTable, i64 *pnChange){
   sqlite3BtreeEnter(p);
   assert( p->inTrans==TRANS_WRITE );
 
+  /* A whole-table DELETE need not open a cursor. */
+  btreeInvalidateColumns(p,(Pgno)iTable);
   rc = saveAllCursors(pBt, (Pgno)iTable, 0);
 
   if( SQLITE_OK==rc ){
@@ -10654,6 +10677,8 @@ static int btreeDropTable(Btree *p, Pgno iTable, int *piMoved){
 int sqlite3BtreeDropTable(Btree *p, int iTable, int *piMoved){
   int rc;
   sqlite3BtreeEnter(p);
+  /* Auto-vacuum may move another root into the vacated page. */
+  btreeInvalidateColumns(p,0);
   rc = btreeDropTable(p, iTable, piMoved);
   sqlite3BtreeLeave(p);
   return rc;
@@ -10690,7 +10715,7 @@ void sqlite3BtreeGetMeta(Btree *p, int idx, u32 *pMeta){
   assert( idx>=0 && idx<=15 );
 
   if( idx==BTREE_DATA_VERSION ){
-    *pMeta = sqlite3PagerDataVersion(pBt->pPager) + p->iBDataVersion;
+    *pMeta = btreeDataVersion(p);
   }else{
     *pMeta = get4byte(&pBt->pPage1->aData[36 + idx*4]);
   }
@@ -10718,6 +10743,10 @@ int sqlite3BtreeUpdateMeta(Btree *p, int idx, u32 iMeta){
   sqlite3BtreeEnter(p);
   assert( p->inTrans==TRANS_WRITE );
   assert( pBt->pPage1!=0 );
+  /* Backup and VACUUM replace pages and change the schema cookie. */
+  if( idx==BTREE_SCHEMA_VERSION ){
+    btreeInvalidateColumns(p,0);
+  }
   pP1 = pBt->pPage1->aData;
   rc = sqlite3PagerWrite(pBt->pPage1->pDbPage);
   if( rc==SQLITE_OK ){

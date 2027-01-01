@@ -149,19 +149,31 @@ static ColumnBlock *columnAppend(ColumnList *p, int sz){
   return b;
 }
 
-static void columnDropLast(sqlite3 *db){
-  ColumnProjection *p;
-  assert( db->colScan.nEntry>0 );
-  p = &db->colScan.a[--db->colScan.nEntry];
+/* Keep the remaining entries in recency order. */
+static void columnDrop(sqlite3 *db, int i){
+  ColumnProjection *p = &db->colScan.a[i];
+  int n = --db->colScan.nEntry;
+  assert( i>=0 && i<=n );
   db->colScan.nByte -= p->nByte;
   columnFree(p->pList);
+  if( i<n ) memmove(p,p+1,(n-i)*sizeof(*p));
 }
 
-/* The pager version is checked when a new B-tree transaction opens. */
-void sqlite3ColumnScanClear(sqlite3 *db){
-  db->colScan.pending.iRoot = 0;
-  while( db->colScan.nEntry ) columnDropLast(db);
-  assert( db->colScan.nByte==0 );
+/*
+** Forget all projections of one table, including negative entries and
+** pending admission. A schema write or an unknown root invalidates all
+** entries. No new entries are built during a write transaction.
+*/
+void sqlite3ColumnScanInvalidate(sqlite3 *db, Pgno iRoot){
+  int i;
+  int all = iRoot<=SCHEMA_ROOT;
+  if( all || db->colScan.pending.iRoot==iRoot ){
+    db->colScan.pending.iRoot = 0;
+  }
+  for(i=db->colScan.nEntry-1; i>=0; i--){
+    if( all || db->colScan.a[i].iRoot==iRoot ) columnDrop(db,i);
+  }
+  assert( db->colScan.nEntry || db->colScan.nByte==0 );
 }
 
 static int columnSame(ColumnProjection *p, Pgno root, ColumnQuery *q){
@@ -223,7 +235,7 @@ static int columnSlots(sqlite3 *db){
 static void columnMakeRoom(sqlite3 *db, int nByte, int nSlot){
   while( db->colScan.nByte>COLUMN_LIMIT-nByte
       || db->colScan.nEntry+nSlot>columnSlots(db) ){
-    columnDropLast(db);
+    columnDrop(db,db->colScan.nEntry-1);
     db->colScan.nEvict++;
   }
 }

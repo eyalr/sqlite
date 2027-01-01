@@ -494,19 +494,44 @@ Use `PRAGMA column_scan_stats` to check actual retained bytes. For a
 pool with little repeated work, end each read transaction promptly
 and leave cross-transaction reuse disabled.
 
-By default, COMMIT and ROLLBACK end reuse. The separate, connection-local
-`PRAGMA column_scan_reuse=ON` also retains projections between read
-transactions and in autocommit. No page references, locks or snapshots
-are kept for this purpose. On opening the next main B-tree transaction,
-SQLite has acquired its normal locks and checked the file header or WAL
-snapshot. A change to the pager data version invalidates the projections.
-A reader already in a WAL transaction continues to see its own snapshot.
-This relies on SQLite's normal cache coherency checks.
+By default, COMMIT and ROLLBACK end reuse. The connection-local
+`PRAGMA column_scan_reuse=ON` also retains projections across transactions
+and in autocommit. No page references, locks or snapshots are kept for
+this purpose. On opening the next main B-tree transaction, SQLite has
+acquired its normal locks and checked the file header or WAL snapshot.
+The cache checks the same version as `PRAGMA main.data_version`. A change
+from another connection invalidates all entries, even if that connection
+only wrote an unrelated table. A reader already in a WAL transaction
+continues to see its own snapshot.
 
-A write transaction on main, replacing or closing the main B-tree,
-disabling column_scan or column_scan_reuse, `PRAGMA shrink_memory` or
-`sqlite3_db_release_memory()` discards all entries. A local rollback
-does not restore them.
+### Local writes with reuse enabled
+
+V20 can keep a projection of one table while this connection writes
+another. For example, on a connection that already enabled column scans
+and reuse, the second SELECT can reuse both columns of readings.
+
+```sql
+SELECT sum(y) FROM readings WHERE x < 100;
+BEGIN IMMEDIATE;
+INSERT INTO events(message) VALUES('sampled');
+COMMIT;
+SELECT sum(y) FROM readings WHERE x < 200;
+```
+
+Opening a writable cursor on a main table discards every entry for that
+table, including negative results and pending admission. This covers
+triggers, cascading actions and writable incremental BLOBs. Even a write
+that matches no rows or changes only an unprojected column can discard
+the table. A whole-table DELETE also invalidates the table when SQLite
+clears its B-tree without opening a cursor. Scans during a main write
+transaction use ordinary SQLite. Rolling back to a savepoint does not
+restore entries.
+
+Writing the main schema, dropping a B-tree, replacing or closing the
+main database, writing raw main pages through `sqlite_dbpage`, a full
+main write rollback or a failed second commit phase clears the cache.
+Disabling column scans or reuse, `PRAGMA shrink_memory` and
+`sqlite3_db_release_memory()` also discard all entries.
 
 ## Hardware and counters
 

@@ -56,7 +56,7 @@ do_execsql_test 1.5 {
 } {3 -1 {} 20 4}
 do_test 1.6 {lindex [colstats] 4} 0
 
-# An upgrade to a write transaction must discard any retained arrays.
+# Without reuse a write upgrade discards all retained arrays.
 do_execsql_test 2.0 {
   BEGIN;
   SELECT sum(y) FROM t;
@@ -1272,4 +1272,109 @@ foreach shared {0 1} {
     } {1 hit}
   }
 }
+
+# Retain an unrelated table across a local commit in each layout.
+# A writable cursor removes every projection of its own table.
+do_test 22.0 {
+  db close
+  sqlite3 db :memory:
+  db eval {
+    PRAGMA column_scan=ON;
+    PRAGMA column_scan_reuse=ON;
+    CREATE TABLE keep(x,y);
+    CREATE TABLE edit(x,y);
+    CREATE TABLE logentry(a);
+    INSERT INTO keep VALUES(1,10),(2,20),(3,30);
+    INSERT INTO edit SELECT * FROM keep;
+  }
+} {}
+foreach shared {0 1} {
+  set left [expr {1+$shared}]
+  do_test 22.1.$shared {
+    db eval "PRAGMA column_scan_shared=$shared"
+    db eval {SELECT sum(y) FROM keep WHERE x<3}
+    set n [lindex [colstats] 4]
+    db eval {SELECT sum(y) FROM edit WHERE x<3}
+    set both [lindex [colstats] 7]
+    db eval {BEGIN IMMEDIATE; UPDATE edit SET y=y+1; COMMIT}
+    set st [colstats]
+    set a [db one {SELECT sum(y) FROM keep WHERE x<3}]
+    set how [lindex [colstats] 17]
+    set b [db one {SELECT sum(y) FROM edit WHERE x<3}]
+    list $both [lindex $st 7] [expr {$n==[lindex $st 4]}] \
+        $a $how $b [lindex [colstats] 17]
+  } [list [expr {2*$left}] $left 1 30 hit [expr {32+2*$shared}] build]
+  do_test 22.2.$shared {
+    db eval {BEGIN; INSERT INTO logentry VALUES(1); COMMIT}
+    set a [db one {SELECT sum(y) FROM keep WHERE x<3}]
+    set how [lindex [colstats] 17]
+    db eval {SELECT sum(y) FROM edit WHERE x<3}
+    list $a $how [lindex [colstats] 17]
+  } {30 hit hit}
+}
+# DELETE without a WHERE clause can clear a table without a cursor.
+do_test 22.3 {
+  db eval {DELETE FROM edit}
+  set left [lindex [colstats] 7]
+  set a [db one {SELECT sum(y) FROM keep WHERE x<3}]
+  set how [lindex [colstats] 17]
+  db eval {INSERT INTO edit VALUES(1,99)}
+  list $left $a $how [db one {SELECT sum(y) FROM edit WHERE x<3}]
+} {2 30 hit 99}
+ifcapable trigger {
+  do_test 22.4 {
+    db eval {
+      CREATE TRIGGER change AFTER INSERT ON logentry BEGIN
+        UPDATE edit SET y=new.a;
+      END;
+      SELECT sum(y) FROM edit;
+      SELECT sum(y) FROM keep;
+      INSERT INTO logentry VALUES(77);
+    }
+    set a [db one {SELECT sum(y) FROM keep}]
+    set how [lindex [colstats] 17]
+    set b [db one {SELECT sum(y) FROM edit}]
+    db eval {DROP TRIGGER change}
+    list $a $how $b [lindex [colstats] 7]
+  } {60 hit 77 0}
+}
+do_test 22.5 {
+  db eval {
+    SELECT sum(y) FROM keep;
+    SELECT sum(y) FROM edit;
+    BEGIN;
+    SAVEPOINT s;
+    UPDATE keep SET y=-1;
+  }
+  set v [db one {SELECT sum(y) FROM keep}]
+  db eval {ROLLBACK TO s; RELEASE s; COMMIT}
+  set left [lindex [colstats] 7]
+  db eval {SELECT sum(y) FROM edit}
+  set how [lindex [colstats] 17]
+  set a [db one {SELECT sum(y) FROM keep}]
+  list $v $left $how $a [lindex [colstats] 17]
+} {-3 1 hit 60 build}
+do_test 22.6 {
+  db eval {BEGIN; UPDATE edit SET x=42; ROLLBACK}
+  lrange [colstats] 4 4
+} 0
+do_test 22.7 {
+  db eval {
+    INSERT INTO edit VALUES(2,'bad');
+    SELECT sum(y) FROM edit;
+    SELECT sum(y) FROM edit;
+  }
+  set how [lindex [colstats] 17]
+  db eval {UPDATE edit SET y=9}
+  set a [db one {SELECT sum(y) FROM edit}]
+  list $how $a [lindex [colstats] 17]
+} {negative 18 build}
+do_test 22.8 {
+  db eval {PRAGMA column_scan_reuse=OFF; BEGIN; SELECT sum(y) FROM keep}
+  set n [lindex [colstats] 7]
+  db eval {UPDATE edit SET y=0}
+  set left [lindex [colstats] 7]
+  db eval COMMIT
+  list $n $left
+} {1 0}
 finish_test

@@ -1757,7 +1757,7 @@ struct sqlite3 {
       int iMod;                  /* Optional divisor of the grouping key */
       int nByte;                 /* Bytes used by this projection */
     } a[8];                      /* Four pairs or eight mixed entries */
-    u32 iVersion;                /* Pager version of this snapshot */
+    u32 iVersion;                /* Main B-tree data version */
     int nEntry;                  /* Number of occupied slots */
     int nByte;                   /* Total bytes of retained blocks */
     int nInt;                    /* L1 target for two integer vectors */
@@ -1987,7 +1987,8 @@ struct sqlite3 {
 # define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
 # define SQLITE_ColumnAuto    HI(0x00800) /* Choose the retained layout */
 # define SQLITE_ColumnCost    HI(0x01000) /* Legacy setting, no effect */
-void sqlite3ColumnScanClear(sqlite3*);
+void sqlite3ColumnScanInvalidate(sqlite3*, Pgno);
+# define sqlite3ColumnScanClear(db) sqlite3ColumnScanInvalidate(db,0)
 #endif
 
 /* Flags used only if debugging */
