@@ -43,6 +43,15 @@ typedef struct ColumnBlock ColumnBlock;
 typedef struct ColumnQuery ColumnQuery;
 typedef struct ColumnGroups ColumnGroups;
 typedef struct ColumnProjection ColumnProjection;
+typedef struct ColumnLayout ColumnLayout;
+typedef struct ColumnPack ColumnPack;
+
+/* Hold a private compact copy until all inputs have been validated. */
+struct ColumnPack {
+  ColumnBlock *pFirst, *pLast;
+  int nByte;
+  int failed;
+};
 typedef void (*ColumnKernel)(ColumnQuery*, const int*, const int*, int);
 typedef unsigned (*ColumnMask)(ColumnQuery*, const double*);
 
@@ -95,6 +104,9 @@ struct ColumnQuery {
   ColumnMask xMask;
   ColumnGroups *pGroup;
   const u8 *aNull;            /* Union of the two input NULL bitmaps */
+  ColumnPack *pPack;          /* Set only during a promotion */
+  u64 start;                  /* Start time of a measured cache hit */
+  int bObserve, hasNull;
 #ifdef COLUMN_SCAN_TUNE
   int nTrial;                 /* Negative if calibration is disabled */
   int aTrial[2][7];           /* Paired times on the same input blocks */
@@ -117,8 +129,28 @@ static void columnDropLast(sqlite3 *db){
   columnFree(p->pList);
 }
 
+/* Keep the key so a slow pair can be suppressed for the current streak. */
+static void columnRetire(sqlite3 *db){
+  ColumnLayout *s = &db->colScan.layout;
+  if( s->hot.pList ){
+    columnFree(s->hot.pList);
+    db->colScan.nByte -= s->hot.nByte;
+    s->hot.nByte = 0;
+    s->hot.pList = 0;
+    s->nRetire++;
+  }
+  s->nRepeat = 0;
+  s->nTarget = 8;
+}
+
 /* The pager version is checked when a new B-tree transaction opens. */
 void sqlite3ColumnScanClear(sqlite3 *db){
+  ColumnLayout *s = &db->colScan.layout;
+  db->colScan.nByte -= s->hot.nByte;
+  columnFree(s->hot.pList);
+  memset(&s->hot,0,sizeof(s->hot));
+  s->nRepeat = s->nIdle = s->nTest = 0;
+  s->nsShared = s->nsPair = 0;
   db->colScan.pending.iRoot = 0;
   while( db->colScan.nEntry ) columnDropLast(db);
   assert( db->colScan.nByte==0 );
@@ -155,7 +187,10 @@ static ColumnProjection *columnFind(sqlite3 *db, Pgno root, ColumnQuery *q){
 
 /* Allow the same maximum number of distinct inputs in both layouts. */
 static int columnSlots(sqlite3 *db){
-  return (db->flags & SQLITE_ColumnShare) ? ArraySize(db->colScan.a) : 4;
+  if( db->flags & (SQLITE_ColumnShare|SQLITE_ColumnAuto) ){
+    return ArraySize(db->colScan.a);
+  }
+  return 4;
 }
 
 /* Charge in-flight blocks against the same budget as retained ones. */
@@ -813,11 +848,14 @@ static int columnReduce(
   return 1;
 }
 
-#ifdef COLUMN_SCAN_TUNE
 static u64 columnTime(void){
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
   struct timespec ts;
   if( clock_gettime(CLOCK_MONOTONIC,&ts) ) return 0;
   return (u64)ts.tv_sec*1000000000 + ts.tv_nsec;
+#else
+  return 0;
+#endif
 }
 
 static int columnMedian(int *a, int n){
@@ -830,6 +868,7 @@ static int columnMedian(int *a, int n){
   return a[n/2];
 }
 
+#ifdef COLUMN_SCAN_TUNE
 /* Require at least a 5 percent lead to override the widest kernel. */
 static void columnChoose(sqlite3 *db, ColumnQuery *q){
   int *a = db->colScan.aTime[db->colScan.iClass];
@@ -986,6 +1025,189 @@ static ColumnBlock *columnAppend(ColumnInput *p, int retain, int n){
 }
 
 /*
+** Copy a block of already normalized inputs to a private list in pair
+** format. The compact copy is optional. Its construction may not evict
+** even one resident column. Keep the count of logical input rows separate
+** from the count of non-NULL pairs used by the reduction.
+*/
+static void columnPack(
+  sqlite3 *db, ColumnQuery *q, ColumnBlock *src, void *x, void *y
+){
+  ColumnPack *p = q->pPack;
+  int half = db->colScan.nInt*sizeof(int);
+  int sz = COLUMN_HEADER + 2*half;
+  int width = (q->flags & COLUMN_REAL) ? sizeof(double) : sizeof(int);
+  int cap = half/width;
+  int i = 0;
+  if( p->failed ) return;
+  while( i<src->nRow ){
+    ColumnBlock *b = p->pLast;
+    u8 *a;
+    int start = i;
+    int j;
+    if( !b || b->nPair==cap ){
+      if( p->nByte>(int)SQLITE_COLUMN_SCAN_LIMIT-db->colScan.nByte-sz ){
+        p->failed = 1;
+        return;
+      }
+      sqlite3BeginBenignMalloc();
+      b = sqlite3Malloc(sz);
+      sqlite3EndBenignMalloc();
+      if( !b ){
+        p->failed = 1;
+        return;
+      }
+      b->pNext = 0;
+      b->nPair = b->nRow = 0;
+      b->iMin = INT_MAX;
+      b->iMax = INT_MIN;
+      if( p->pLast ){
+        p->pLast->pNext = b;
+      }else{
+        p->pFirst = b;
+      }
+      p->pLast = b;
+      p->nByte += sz;
+    }
+    a = COLUMN_DATA(b);
+    j = b->nPair;
+    if( !q->aNull ){
+      int n = MIN(cap-j,src->nRow-i);
+      memcpy(a+j*width,(u8*)x+i*width,n*width);
+      memcpy(a+half+j*width,(u8*)y+i*width,n*width);
+      i += n;
+      j += n;
+    }else{
+      for(; i<src->nRow && j<cap; i++){
+        if( q->aNull[i/8] & (1<<(i%8)) ) continue;
+        if( q->flags & COLUMN_REAL ){
+          ((double*)a)[j] = ((double*)x)[i];
+          ((double*)(a+half))[j] = ((double*)y)[i];
+        }else{
+          ((int*)a)[j] = ((int*)x)[i];
+          ((int*)(a+half))[j] = ((int*)y)[i];
+        }
+        j++;
+      }
+    }
+    b->nPair = j;
+    b->nRow += i-start;
+    if( q->pGroup ){
+      if( b->iMin>src->iMin ) b->iMin = src->iMin;
+      if( b->iMax<src->iMax ) b->iMax = src->iMax;
+    }
+  }
+}
+
+/* Return zero if no reliable monotonic timing is available. */
+static int columnElapsed(u64 start){
+  u64 end = columnTime();
+  return start && end>start && end-start<=INT_MAX ? (int)(end-start) : 0;
+}
+
+/*
+** Follow one streak of fully resident projections. A missing input
+** cancels the streak before admission. An unrelated hit can interrupt
+** an established pair twice before that pair gives up its space.
+** A negative nRepeat suppresses retries until the projection changes.
+*/
+static void columnObserve(
+  sqlite3 *db, Pgno root, ColumnQuery *q, ColumnPack *p, int nReady
+){
+  ColumnLayout *s = &db->colScan.layout;
+  if( s->hot.pList ){
+    if( ++s->nIdle<3 ) return;
+    columnRetire(db);
+  }
+  if( !columnSame(&s->hot,root,q) ){
+    columnKeySet(&s->hot,root,q);
+    s->nRepeat = 0;
+    s->nTarget = 8;
+  }
+  if( nReady<2 || s->nRepeat<0 ) return;
+  if( s->nRepeat==s->nTarget ){
+    /* Dense and grouped inputs have a known packed size. Avoid a
+    ** partial copy if the available space cannot hold all blocks. */
+    if( s->nTarget==24 || q->pGroup ){
+      int sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
+      int nBlock = (q->flags & COLUMN_REAL) ? nReady : (nReady+1)/2;
+      if( nBlock>(SQLITE_COLUMN_SCAN_LIMIT-db->colScan.nByte)/sz ){
+        p->failed = 1;
+      }
+    }
+    q->pPack = p;
+  }else{
+    q->bObserve = 1;
+    q->start = columnTime();
+  }
+}
+
+/*
+** Publish only after a complete successful shared scan. Packing is
+** cheaper to amortize for a nullable input, a width conversion or a
+** group key computed on each scan. Wait longer for a dense pair.
+*/
+static void columnLearn(sqlite3 *db, ColumnQuery *q){
+  ColumnLayout *s = &db->colScan.layout;
+  ColumnPack *p = q->pPack;
+  if( p ){
+    if( p->failed ){
+      columnFree(p->pFirst);
+      s->nRepeat = -1;
+      s->nSkip++;
+      db->colScan.zDecision = "skip";
+    }else{
+      assert( p->pFirst && !s->hot.pList );
+      s->hot.pList = p->pFirst;
+      s->hot.nByte = p->nByte;
+      db->colScan.nByte += p->nByte;
+      s->nPromote++;
+      s->nIdle = 0;
+      s->nTest = -2;
+      s->nsShared = columnMedian(s->aTime,ArraySize(s->aTime));
+      s->nsPair = 0;
+      db->colScan.zDecision = "promote";
+    }
+  }else if( q->bObserve ){
+    if( !q->hasNull && !q->pGroup ){
+      if( q->iX==q->iY ){
+        s->nRepeat = -1;
+        return;
+      }
+      if( (q->flags & COLUMN_REAL)==0
+       || (q->flags & COLUMN_REAL)==COLUMN_REAL
+      ){
+        s->nTarget = 24;
+      }
+    }
+    s->aTime[s->nRepeat % ArraySize(s->aTime)] = columnElapsed(q->start);
+    s->nRepeat++;
+  }
+}
+
+/* Exclude conversion and the first two compact hits from the comparison.
+** Keep the copy only if the measured median improves by at least 5%.
+** Without usable timings, rely on the reuse and pressure rules alone. */
+static void columnCheckPair(sqlite3 *db, ColumnQuery *q){
+  ColumnLayout *s = &db->colScan.layout;
+  int n = ArraySize(s->aTime);
+  db->colScan.zDecision = "compact";
+  s->nHit++;
+  s->nIdle = 0;
+  if( s->nTest<n ){
+    if( s->nTest>=0 ) s->aTime[s->nTest] = columnElapsed(q->start);
+    if( ++s->nTest==n ){
+      s->nsPair = columnMedian(s->aTime,n);
+      if( s->nsShared && s->nsPair && (i64)s->nsPair*100>(i64)s->nsShared*95 ){
+        columnRetire(db);
+        s->nRepeat = -1;
+        db->colScan.zDecision = "retire";
+      }
+    }
+  }
+}
+
+/*
 ** Pass the native vectors directly to the kernels. Use at most one
 ** scratch vector to widen an integer operand or compute remainders.
 ** If both inputs contain NULLs, merge their masks in scratch space.
@@ -1048,6 +1270,8 @@ static int columnApply(
     else vx = v;
   }
   b.nRow = b.nPair = n;
+  if( q->aNull ) q->hasNull = 1;
+  if( q->pPack ) columnPack(db,q,&b,vx,vy);
   return columnRun(db,q,&b,vx,vy);
 }
 
@@ -1175,7 +1399,10 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   int empty;
   int adaptive = (db->flags & SQLITE_ColumnAdapt)!=0;
   int retain = !db->autoCommit || (db->flags & SQLITE_ColumnReuse)!=0;
-  int shared = retain && (db->flags & SQLITE_ColumnShare)!=0;
+  int automatic = retain && (db->flags & SQLITE_ColumnAuto)!=0;
+  int shared = automatic || (retain && (db->flags & SQLITE_ColumnShare)!=0);
+  ColumnLayout *layout = &db->colScan.layout;
+  ColumnPack pack = {0,0,0,0};
   int nSlot = 1, nPinned = 0, nInput = 0, szLoad;
   int nReady = 0;
   ColumnInput aInput[2];
@@ -1218,7 +1445,14 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   if( q.flags & COLUMN_REAL ) nBatch /= 2;
   db->colScan.nBatch = nBatch;
   sz = COLUMN_HEADER + 2*db->colScan.nInt*sizeof(int);
-  hit = retain ? columnFind(db,pCur->pgnoRoot,&q) : 0;
+  if( automatic && layout->hot.pList
+   && columnSame(&layout->hot,pCur->pgnoRoot,&q)
+  ){
+    hit = &layout->hot;
+    shared = 0;
+  }else{
+    hit = retain ? columnFind(db,pCur->pgnoRoot,&q) : 0;
+  }
   if( hit && !hit->pList ){
     db->colScan.zDecision = "negative";
     sqlite3_free(q.pGroup);
@@ -1243,6 +1477,8 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     nReady = hit->nByte/sz;
   }
   if( nSlot ){
+    /* Reclaim derived storage before the planner considers eviction. */
+    if( automatic ) columnRetire(db);
     rc = sqlite3BtreeFirst(c,&empty);
     if( rc!=SQLITE_OK || empty ){
       db->colScan.zDecision = rc ? "error" : "empty";
@@ -1285,9 +1521,19 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
   }
 #endif
   if( shared ){
+    if( automatic && !nSlot ){
+      columnObserve(db,pCur->pgnoRoot,&q,&pack,nReady);
+    }
     rc = columnShared(db,pCur,&q,aInput,nInput,szLoad,nPinned,&nRow);
-    if( rc!=SQLITE_DONE ) goto scan_failed;
+    if( rc!=SQLITE_DONE ){
+      columnFree(pack.pFirst);
+      goto scan_failed;
+    }
+    if( automatic ) columnLearn(db,&q);
   }else if( hit ){
+    if( automatic && layout->nTest<ArraySize(layout->aTime) ){
+      q.start = columnTime();
+    }
     for(b=hit->pList; b; b=b->pNext){
       if( AtomicLoad(&db->u1.isInterrupted) ){
         rc = SQLITE_INTERRUPT;
@@ -1298,6 +1544,7 @@ int sqlite3ColumnScan(Vdbe *v, Op *r){
     }
     db->colScan.nHit++;
     db->colScan.zDecision = "hit";
+    if( automatic ) columnCheckPair(db,&q);
   }else{
     do{
       if( AtomicLoad(&db->u1.isInterrupted) ){

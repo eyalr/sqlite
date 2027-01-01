@@ -64,6 +64,7 @@ static void populate(int wide){
     for(i=0; i<nRow; i++){
       int j;
       for(j=1; j<=8; j++) OK(sqlite3_bind_int(p,j,(int)randomValue()));
+      if( wide==2 && i%5!=1 ) OK(sqlite3_bind_null(p,8));
       if( i%5 ) OK(sqlite3_bind_int(p,9,(int)randomValue()));
       else OK(sqlite3_bind_null(p,9));
       check(sqlite3_step(p)==SQLITE_DONE,"insert wide");
@@ -231,7 +232,7 @@ static u64 run(const Work *w, sqlite3_stmt **ap, int trial){
 /* Read counters using a fresh statement, outside the timed region. */
 typedef struct Metrics Metrics;
 struct Metrics {
-  int a[24];
+  int a[31];
   char zKernel[16];
   char zDecision[16];
 };
@@ -241,7 +242,7 @@ static void stats(Metrics *m){
   int i;
   memset(m,0,sizeof(*m));
   if( sqlite3_step(p)==SQLITE_ROW ){
-    for(i=0; i<sqlite3_column_count(p) && i<24; i++){
+    for(i=0; i<sqlite3_column_count(p) && i<31; i++){
       if( i==6 || i==17 ){
         const unsigned char *z = sqlite3_column_text(p,i);
         if( z ) sqlite3_snprintf(16,i==6 ? m->zKernel : m->zDecision,"%s",z);
@@ -263,11 +264,73 @@ static void prime(const Work *w){
             "SELECT sum(r) FROM fact WHERE x<5000");
   }
 }
+static void report(
+  const Work *w, const char *mode, int i, int step, double ms, u64 hash,
+  Metrics *prev, Metrics *cur
+){
+  int j;
+  printf("%s,%d,%s,%d,%d,%.6f,%llu",mode,nRow,w->zName,i,w->repeat,
+         ms,(unsigned long long)hash);
+  for(j=0; j<4; j++) printf(",%d",cur->a[j]-prev->a[j]);
+  printf(",%d,%d",cur->a[4],cur->a[8]-prev->a[8]);
+  for(j=11; j<=16; j++) printf(",%d",cur->a[j]-prev->a[j]);
+  printf(",%s,%d,%s,%d,%d",cur->zDecision,cur->a[18],cur->zKernel,
+         cur->a[19],cur->a[20]);
+  for(j=21; j<24; j++) printf(",%d",cur->a[j]-prev->a[j]);
+  printf(",%d,%d",cur->a[7],prev->a[4]);
+  for(j=24; j<28; j++) printf(",%d",cur->a[j]-prev->a[j]);
+  printf(",%d,%d,%d,%d\n",cur->a[28],cur->a[29],cur->a[30],step);
+}
+
+/* Record individual scans so the cost of promotion stays visible. Each
+** transaction starts with no retained columns. Change the bound on every
+** numeric execution to ensure that cached inputs remain reusable. */
+static void traceLayout(
+  const char *mode, int trials, const char *name, const char *pairs, int n
+){
+  sqlite3_stmt *ap[8] = {0};
+  Work w = {0,0,BUILD,5000,1};
+  int i, j;
+  int count;
+  w.zName = name;
+  if( pairs ){
+    count = preparePairs(ap,pairs);
+  }else{
+    ap[0] = prepare("SELECT x%16,sum(y) FROM fact GROUP BY 1 ORDER BY 1");
+    w.bound = 0;
+    count = 1;
+  }
+  for(i=1; i<=trials; i++){
+    Metrics prev, cur;
+    execSql("BEGIN");
+    stats(&prev);
+    for(j=0; j<n; j++){
+      sqlite3_stmt *one[2] = {0};
+      double t;
+      u64 hash;
+      /* The changing workload visits six other pairs between two runs
+      ** of 48 repeated queries. Both transitions are timed. */
+      int k = count==1 || j<48 ? 0 : j<54 ? j-47 : 7;
+      check(k<count,"invalid layout sequence");
+      one[0] = ap[k];
+      t = nowMs();
+      hash = run(&w,one,i+3*j);
+      t = nowMs()-t;
+      stats(&cur);
+      report(&w,mode,i,j+1,t,hash,&prev,&cur);
+      prev = cur;
+    }
+    execSql("COMMIT");
+    fflush(stdout);
+  }
+  for(i=0; i<count; i++) OK(sqlite3_finalize(ap[i]));
+}
+
 static void measure(const Work *w, const char *mode, int trials){
   sqlite3_stmt *p[8] = {0};
   sqlite3_stmt *before[8] = {0};
   Work prep = *w;
-  int i, j;
+  int i;
   Metrics prev, cur;
   int primed = w->kind==PRESSURE || w->kind==BUDGET;
   int warm = w->kind==WARM || w->kind==ALTWARM;
@@ -317,15 +380,7 @@ static void measure(const Work *w, const char *mode, int trials){
     if( w->kind==REUSE ) execSql("PRAGMA column_scan_reuse=OFF");
     if( w->kind==BUILD ) execSql("COMMIT");
     if( w->kind==WRITE ) execSql("ROLLBACK");
-    printf("%s,%d,%s,%d,%d,%.6f,%llu",mode,nRow,w->zName,i,w->repeat,
-           ms,(unsigned long long)hash);
-    for(j=0; j<4; j++) printf(",%d",cur.a[j]-prev.a[j]);
-    printf(",%d,%d",cur.a[4],cur.a[8]-prev.a[8]);
-    for(j=11; j<=16; j++) printf(",%d",cur.a[j]-prev.a[j]);
-    printf(",%s,%d,%s,%d,%d",cur.zDecision,cur.a[18],cur.zKernel,
-           cur.a[19],cur.a[20]);
-    for(j=21; j<24; j++) printf(",%d",cur.a[j]-prev.a[j]);
-    printf(",%d,%d\n",cur.a[7],prev.a[4]);
+    report(w,mode,i,0,ms,hash,&prev,&cur);
   }
   if( warm ) execSql("COMMIT");
   for(i=0; i<8; i++){
@@ -340,19 +395,24 @@ int main(int argc, char **argv){
   const char *mode;
   sqlite3_stmt *p;
   if( argc!=4 && argc!=5 ){
-    fprintf(stderr,"Usage: %s DB create|create-wide ROWS | DB "
-                   "stock|off|on|adaptive|shared TRIALS"
-                   " [short|extra|tiny|budget|scans|sharing]\n",argv[0]);
+    fprintf(stderr,"Usage: %s DB create|create-wide|create-layout ROWS"
+                   " | DB "
+                   "stock|off|on|adaptive|shared|auto TRIALS"
+                   " [short|extra|tiny|budget|scans|sharing|layout|groups]"
+                   "\n",argv[0]);
     return 1;
   }
   mode = argv[2];
-  if( strcmp(mode,"create")==0 || strcmp(mode,"create-wide")==0 ){
+  if( strcmp(mode,"create")==0 || strcmp(mode,"create-wide")==0
+   || strcmp(mode,"create-layout")==0
+  ){
     FILE *in = fopen(argv[1],"rb");
     check(!in,"choose a new database file");
     nRow = atoi(argv[3]);
     check(nRow>=1 && nRow<=10000000,"row count");
     OK(sqlite3_open(argv[1],&db));
-    populate(strcmp(mode,"create-wide")==0);
+    populate(strcmp(mode,"create-layout")==0 ? 2 :
+             strcmp(mode,"create-wide")==0);
     OK(sqlite3_close(db));
     return 0;
   }
@@ -368,7 +428,16 @@ int main(int argc, char **argv){
           "shared columns unavailable");
     OK(sqlite3_finalize(p));
   }
-  if( strcmp(mode,"adaptive")==0 || strcmp(mode,"shared")==0 ){
+  if( strcmp(mode,"auto")==0 ){
+    execSql("PRAGMA column_scan_auto_layout=ON");
+    p = prepare("PRAGMA column_scan_auto_layout");
+    check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
+          "automatic layout selection unavailable");
+    OK(sqlite3_finalize(p));
+  }
+  if( strcmp(mode,"adaptive")==0 || strcmp(mode,"shared")==0
+   || strcmp(mode,"auto")==0
+  ){
     execSql("PRAGMA column_scan=ON;PRAGMA column_scan_adaptive=ON");
     p = prepare("PRAGMA column_scan_adaptive");
     check(sqlite3_step(p)==SQLITE_ROW && sqlite3_column_int(p,0)==1,
@@ -397,7 +466,24 @@ int main(int argc, char **argv){
        "fallbacks,bytes,evictions,bypasses,probes,rejections,budget_streams,"
        "deferred,calibrations,decision,estimated_rows,kernel,avx2_ns,"
        "avx512_ns,column_builds,column_reuses,partial_hits,entries,"
-       "bytes_before");
+       "bytes_before,promotions,compact_hits,demotions,promotion_skips,"
+       "compact_bytes,shared_ns,compact_ns,step");
+  if( argc==5
+   && (strcmp(argv[4],"layout")==0 || strcmp(argv[4],"groups")==0)
+  ){
+    execSql("SELECT sum(x+0) FROM fact NOT INDEXED");
+    if( strcmp(argv[4],"groups")==0 ){
+      traceLayout(mode,trials,"grouped",0,48);
+    }else{
+      traceLayout(mode,trials,"dense","xy",96);
+      traceLayout(mode,trials,"nullable","xn",96);
+      traceLayout(mode,trials,"sparse","xd",96);
+      traceLayout(mode,trials,"mixed","xr",48);
+      traceLayout(mode,trials,"changing","xdxyxzxwyzywzwxn",102);
+    }
+    OK(sqlite3_close(db));
+    return 0;
+  }
   if( argc==5 && strcmp(argv[4],"sharing")==0 ){
     for(i=0; i<(int)(sizeof(overlap)/sizeof(Work)); i++){
       measure(&overlap[i],mode,trials);

@@ -1182,8 +1182,8 @@ void sqlite3Pragma(
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
   case PragTyp_COLUMN_SCAN_STATS: {
     int i = db->colScan.iClass;
-    pParse->nMem = 24;
-    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiii",
+    pParse->nMem = 31;
+    sqlite3VdbeMultiLoad(v, 1, "iiiiiisiiiiiiiiiisiiiiiiiiiiiii",
         (int)db->colScan.nBuild, (int)db->colScan.nHit,
         (int)db->colScan.nStream, (int)db->colScan.nFallback,
         db->colScan.nByte, db->colScan.nBatch, db->colScan.zKernel,
@@ -1196,7 +1196,11 @@ void sqlite3Pragma(
         i<0 ? 0 : db->colScan.aTime[i][0],
         i<0 ? 0 : db->colScan.aTime[i][1],
         (int)db->colScan.nColumn, (int)db->colScan.nReuse,
-        (int)db->colScan.nPartial);
+        (int)db->colScan.nPartial,
+        (int)db->colScan.layout.nPromote, (int)db->colScan.layout.nHit,
+        (int)db->colScan.layout.nRetire, (int)db->colScan.layout.nSkip,
+        db->colScan.layout.hot.nByte, db->colScan.layout.nsShared,
+        db->colScan.layout.nsPair);
     break;
   }
 #endif
@@ -1213,7 +1217,7 @@ void sqlite3Pragma(
       }
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-      if( mask==SQLITE_ColumnShare
+      if( (mask & (SQLITE_ColumnShare|SQLITE_ColumnAuto))!=0
        && ((db->flags & mask)!=0)!=sqlite3GetBoolean(zRight,0)
       ){
         sqlite3ColumnScanClear(db);

@@ -1757,6 +1757,14 @@ struct sqlite3 {
       int iMod;                  /* Optional divisor of the grouping key */
       int nByte;                 /* Bytes used by this projection */
     } a[8];                      /* Four pairs or eight single columns */
+    struct ColumnLayout {
+      struct ColumnProjection hot; /* Candidate or derived compact pair */
+      int nRepeat, nTarget;       /* Consecutive hits and promotion threshold */
+      int nIdle, nTest;           /* Inactive scans and compact trials */
+      int aTime[7];               /* Recent whole-scan times in nanoseconds */
+      int nsShared, nsPair;       /* Most recent medians */
+      u32 nPromote, nHit, nRetire, nSkip;
+    } layout;
     u32 iVersion;                /* Pager version of this snapshot */
     int nEntry;                  /* Number of occupied slots */
     int nByte;                   /* Total bytes of retained blocks */
@@ -1987,6 +1995,7 @@ struct sqlite3 {
 # define SQLITE_ColumnReuse   HI(0x00100) /* Keep unchanged projections */
 # define SQLITE_ColumnAdapt   HI(0x00200) /* Plan and tune column scans */
 # define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
+# define SQLITE_ColumnAuto    HI(0x00800) /* Choose the retained layout */
 void sqlite3ColumnScanClear(sqlite3*);
 #endif
 

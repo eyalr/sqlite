@@ -120,6 +120,76 @@ unsupported values, allocation failures and size limits cannot publish a
 partial column. An unsupported projection can be remembered separately
 without marking its individual inputs unusable for other projections.
 
+## Automatic layout selection
+
+Build with the same compile option and enable these connection settings.
+
+```sql
+PRAGMA column_scan = ON;
+PRAGMA column_scan_auto_layout = ON;
+PRAGMA column_scan_auto_layout;
+```
+
+The last statement should return 1. Automatic selection starts with
+shared columns and can keep one additional compact pair per connection.
+It takes precedence over `column_scan_shared`. It works with or without
+`column_scan_adaptive`, which controls admission and SIMD calibration.
+All switches default to OFF. Changing either layout switch clears the
+retained inputs, any derived pair, the reuse history and calibration.
+When automatic selection is disabled, the shared switch determines the
+layout again. Automatic selection does not enable autocommit retention.
+
+### When SQLite tries a compact pair
+
+Only fully cached inputs count towards a streak. The key includes the
+table root, ordered physical columns, numeric representations, grouping
+mode and divisor. The predicate, bound and aggregate do not affect the
+layout. For example, changing a threshold still counts as another use.
+A column used twice without NULLs in an ordinary aggregate already takes
+only one vector, so it stays shared. A single shared block also stays
+shared.
+
+* After eight consecutive hits, try packing on the next hit for nullable
+  inputs, mixed widths and grouped scans. For a dense pair of the same
+  width wait for 24 hits. Starting with an empty cache, these are queries
+  10 and 26 respectively. The first query builds the shared inputs.
+* Copy from the normalized vectors while evaluating that hit. Skip rows
+  with a NULL in either input. Maintain forward order, logical row counts,
+  widened values and the group key range. The copy combines blocks until
+  each compact block is full. The original columns remain available for
+  reversed inputs, new combinations and changes to the grouping expression.
+* Charge the derived blocks to the same per-connection limit. A compact
+  copy cannot evict a shared input. Check the full size in advance for
+  dense pairs and groups. Check the remaining budget at every allocation
+  for all cases. If allocation fails or a copy would exceed the limit,
+  discard the private list, finish the shared scan and suppress another
+  attempt for this streak. An interrupted or unsuccessful scan cannot
+  publish the copy.
+
+### When SQLite returns to shared columns
+
+On Linux with a usable monotonic clock, compare the median time of the
+last seven shared hits with seven compact hits. Exclude the conversion
+and first two compact hits. The timing covers in-memory execution inside
+the VDBE and excludes SQL preparation, cache lookup and client overhead.
+A compact pair must reduce measured time by at least 5% to stay resident.
+After an unsuccessful timing trial, continue sharing until the candidate
+changes or a miss resets the history. If timing is unavailable, the
+streak and memory rules still apply.
+
+A different pair using already resident inputs can interrupt the compact
+pair twice. The third consecutive interruption releases the copy. A miss
+requiring any new column releases the copy before admission planning,
+even if the new input later streams. A snapshot change, memory release or
+layout switch also clears it. These normal invalidations do not increment
+the demotion count.
+
+These are heuristics. The comparison measures recurring cost and cannot
+predict whether future queries will recover the conversion cost. A short
+burst may pay to build a copy and never use it. A change in selectivity
+or aggregate can affect the timing comparison. Measure complete sequences
+with representative bind values and compare the two fixed layouts.
+
 ## Adaptive planning
 
 `PRAGMA column_scan_adaptive=ON` is optional and defaults to OFF. It
@@ -261,15 +331,30 @@ Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
 | column_builds | Individual shared columns admitted |
 | column_reuses | Resident columns used by successful shared scans |
 | partial_hits | Shared scans that read one resident and one missing input |
+| promotions | Compact copies completed from shared inputs |
+| compact_hits | Scans served by a derived pair, including timing trials |
+| demotions | Derived copies dropped by the layout policy |
+| promotion_skips | Copies abandoned due to the byte cap or allocation failure |
+| compact_bytes | Portion of bytes used by the current compact copy |
+| shared_ns | Median shared scan time at the last promotion, or zero |
+| compact_ns | Median at the end of its compact trial, or zero |
 
-The first 21 fields retain their original order. A shared input used in
+The first 24 fields retain their original order. A shared input used in
 both roles is counted once per query. A partial fill increments builds,
 column_builds, column_reuses and partial_hits. A deferred scan that uses
-the pair path does not count as a partial hit. The decision is
+the pair path does not count as a partial hit. A promotion counts as a
+shared hit. A compact hit increments hits and compact_hits. It does
+not increment column_reuses. The derived copy occupies no column slot.
+Snapshot invalidation resets both layout medians. A demotion retains
+the most recent timings until invalidation or the next promotion.
+
+The decision is
 `size`, `rejected`, `negative`, `budget`, `deferred`, `stream`, `build`,
-`partial`, `hit`, `fallback`, `empty` or `error`. A query that never matches
-a scan leaves the previous decision in place. A probe rejection is separate
-from a fallback after packing has started.
+`partial`, `hit`, `promote`, `compact`, `retire`, `skip`, `fallback`, `empty`
+or `error`. The retire decision records the compact hit that failed the
+timing comparison. A query that never matches a scan leaves the
+previous decision in place. A probe rejection is separate from a fallback
+after packing has started.
 
 FULLSCAN_STEP counts logical steps. VM_STEP counts executed opcodes.
 EXPLAIN QUERY PLAN describes the ordinary plan, including a possible
@@ -298,6 +383,11 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./stock-bench wide.db stock 7 sharing > wide-stock.csv
 ./modified-bench wide.db adaptive 7 sharing > wide-pairs.csv
 ./modified-bench wide.db shared 7 sharing > wide-shared.csv
+./modified-bench wide.db auto 7 sharing > wide-auto.csv
+./stock-bench layout.db create-layout 1000003
+./stock-bench layout.db stock 2 layout > stock-trace.csv
+./modified-bench layout.db shared 2 layout > shared-trace.csv
+./modified-bench layout.db auto 2 layout > auto-trace.csv
 ```
 
 Use a new disposable database. The harness uses identical prepared SQL,
@@ -322,6 +412,13 @@ The bar separates untimed priming queries from timed queries. All queries
 in one trial use the same read transaction. Retained bytes are captured
 before COMMIT. Each trial clears the retained inputs. The `shared` driver
 setting turns on both adaptive planning and shared storage.
+
+The `create-layout` fixture also makes d NULL in 80% of rows. Use the
+`layout` subset to trace fixed and changing input sequences or `groups`
+for repeated grouped sums. Each row includes a one-based step number
+within the transaction. The trace records per-query times, including the
+fill and conversion. Counter snapshots occur outside the timer. The
+`auto` setting enables automatic layout selection and adaptive planning.
 
 Run `make OPTS=-DSQLITE_ENABLE_COLUMN_SCAN testfixture` in a fresh
 configured build directory and use

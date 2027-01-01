@@ -2962,7 +2962,10 @@ int sqlite3BtreeClose(Btree *p){
   BtShared *pBt = p->pBt;
 
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  if( p==p->db->aDb[0].pBt ) sqlite3ColumnScanClear(p->db);
+  /* A standalone B-tree can have no database array. */
+  if( p->db->aDb && p==p->db->aDb[0].pBt ){
+    sqlite3ColumnScanClear(p->db);
+  }
 #endif
 
   /* Close all cursors opened via this handle.  */
@@ -3807,7 +3810,7 @@ static SQLITE_NOINLINE int btreeBeginTrans(
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
     /* The pager has checked the file header or opened the WAL snapshot.
     ** Discard projections whenever it invalidates its own cached pages. */
-    if( p==p->db->aDb[0].pBt ){
+    if( p->db->aDb && p==p->db->aDb[0].pBt ){
       u32 v = sqlite3PagerDataVersion(pBt->pPager);
       if( wrflag || v!=p->db->colScan.iVersion ){
         sqlite3ColumnScanClear(p->db);
@@ -4400,7 +4403,7 @@ static void btreeEndTransaction(Btree *p){
   pBt->bDoTruncate = 0;
 #endif
 #ifdef SQLITE_ENABLE_COLUMN_SCAN
-  if( p==db->aDb[0].pBt && (db->flags & SQLITE_ColumnReuse)==0 ){
+  if( db->aDb && p==db->aDb[0].pBt && (db->flags & SQLITE_ColumnReuse)==0 ){
     sqlite3ColumnScanClear(db);
   }
 #endif
