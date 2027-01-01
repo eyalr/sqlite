@@ -577,17 +577,20 @@ int main(int argc, char **argv){
     }else if( strcmp(argv[4],"kernels")==0 ){
       traceKernels(mode,trials);
     }else if( strcmp(argv[4],"filters")==0 ){
-      /* Change the first threshold on every execution. */
-      for(i=2; i<=8; i*=2){
+      /* Change the first threshold on every execution. Spread the rest
+      ** across the input range so summaries rarely resolve a filter. */
+      static const int widths[] = {2,4,8,9,16,17,32};
+      for(i=0; i<(int)(sizeof(widths)/sizeof(widths[0])); i++){
+        int n = widths[i];
         char name[24];
         Work w = {name,0,BUILD,5000,1};
         sqlite3_str *s = sqlite3_str_new(db);
         char *sql;
         int j;
-        sqlite3_snprintf(sizeof(name),name,"filters_%d",i);
+        sqlite3_snprintf(sizeof(name),name,"filters_%d",n);
         sqlite3_str_appendall(s,"SELECT sum(y) FILTER (WHERE x<?)");
-        for(j=1; j<i; j++){
-          sqlite3_str_appendf(s,",sum(y) FILTER (WHERE x<%d)",j*1100);
+        for(j=1; j<n; j++){
+          sqlite3_str_appendf(s,",sum(y) FILTER (WHERE x<%d)",j*10000/n);
         }
         sqlite3_str_appendall(s," FROM fact");
         sql = sqlite3_str_finish(s);

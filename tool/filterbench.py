@@ -15,15 +15,14 @@ from pathlib import Path
 import statistics
 import time
 
-from scanlimits import DB, ENGINES
+from scanlimits import DB, ENGINES, filter_terms
 
 SIZES = (8, 9, 16, 17, 32)
 MODES = ("single", "split")
 
 
 def queries(n, mode):
-    step = 3000 if n <= 9 else 32768//(n+1)
-    fields = [f"sum(y) FILTER(WHERE x<{i*step})" for i in range(1, n+1)]
+    fields = filter_terms(n)
     width = n if mode == "single" else 8
     return ["SELECT " + ",".join(fields[i:i+width]) + " FROM t"
             for i in range(0, n, width)]

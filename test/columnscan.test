@@ -1063,6 +1063,12 @@ foreach shared {0 1} {
     lappend terms "sum(y) FILTER (WHERE x<$bound)"
     if {[llength $terms]>1} {lappend tests [join $terms ,]}
   }
+  # Cross two batch boundaries, including terms resolved by summaries.
+  set prefix [join $terms ,]
+  foreach bound {0 6 11 29 57 67 72 85 130} {
+    lappend terms "sum(y) FILTER (WHERE x<$bound)"
+    lappend tests [join $terms ,]
+  }
   lappend tests {
     count(y) FILTER (WHERE x<64), sum(y) FILTER (WHERE x<=32),
     sum(y) FILTER (WHERE x<0), count(y) FILTER (WHERE x<123)
@@ -1076,6 +1082,10 @@ foreach shared {0 1} {
   } {
     count(y) FILTER (WHERE r=0.0), sum(y) FILTER (WHERE r<=0.25)
   }
+  lappend tests "$prefix, count(y) FILTER (WHERE x=8),
+      sum(y) FILTER (WHERE x>=13), count(y) FILTER (WHERE x<77)"
+  lappend tests [string map {sum(y) sum(r)} [join $terms ,]]
+  lappend tests [string map {sum(y) count(*)} [join $terms ,]]
   set i 0
   foreach select $tests {
     incr i
@@ -1084,13 +1094,17 @@ foreach shared {0 1} {
       db eval {PRAGMA column_scan=OFF}
       set ref [db eval $sql]
       db eval {PRAGMA column_scan=ON; BEGIN}
-      set before [lindex [colstats] 1]
+      set before [colstats]
       set first [db eval $sql]
       set second [db eval $sql]
-      set after [lindex [colstats] 1]
       db eval COMMIT
-      list [expr {$first eq $ref && $second eq $ref}] [expr {$after-$before}]
-    } {1 1}
+      set stream [db eval $sql]
+      set after [colstats]
+      list [expr {$first eq $ref && $second eq $ref && $stream eq $ref}] \
+           [expr {[lindex $after 0]-[lindex $before 0]}] \
+           [expr {[lindex $after 1]-[lindex $before 1]}] \
+           [expr {[lindex $after 2]-[lindex $before 2]}]
+    } {1 1 1 1}
   }
 }
 # Reject the entire loop on a mismatch, even in the last term.
@@ -1099,10 +1113,10 @@ foreach other [list {count(*) FILTER (WHERE x<4)} {sum(y)} \
     {sum(y) FILTER (WHERE y<7)} {sum(r) FILTER (WHERE x<2)} \
     {sum(y) FILTER (WHERE x<1 AND y>0)} {max(y) FILTER (WHERE x<1)} \
     {sum(y+1) FILTER (WHERE x<2)} {sum(y) FILTER (WHERE x<NULL)} \
-    [join $terms ,]] {
+    {sum(DISTINCT y) FILTER (WHERE x<7)}] {
   incr i
   do_test 17.2.$i {
-    set sql "SELECT sum(y) FILTER (WHERE x<30), $other FROM f"
+    set sql "SELECT $prefix, $other FROM f"
     db eval {PRAGMA column_scan=OFF}
     set ref [db eval $sql]
     db eval {PRAGMA column_scan=ON; BEGIN}
@@ -1113,10 +1127,45 @@ foreach other [list {count(*) FILTER (WHERE x<4)} {sum(y)} \
     expr {$ref eq $test && $before eq $after}
   } 1
 }
-do_execsql_test 17.3 {
-  DELETE FROM f;
-  SELECT sum(y) FILTER (WHERE x<2), count(y) FILTER (WHERE x<3) FROM f;
-} {{} 0}
+# A late value outside the packed range must replay the whole query.
+do_test 17.3 {
+  db eval {INSERT INTO f VALUES(101,9223372036854775807,0),(101,1,0)}
+  set sql "SELECT $prefix, typeof(sum(y) FILTER (WHERE x=101)) FROM f"
+  db eval {PRAGMA column_scan=OFF}
+  set ref [db eval $sql]
+  db eval {PRAGMA column_scan=ON; BEGIN}
+  set first [db eval $sql]
+  set decision [lindex [colstats] 17]
+  set again [db eval $sql]
+  db eval COMMIT
+  list [lindex $ref end] $decision [expr {$first eq $ref && $again eq $ref}]
+} {real fallback 1}
+do_test 17.4 {
+  db eval {DELETE FROM f}
+  db eval "SELECT $prefix, count(y) FILTER (WHERE x<3) FROM f"
+} [linsert [lrepeat 8 {}] end 0]
+
+# Do not truncate the step count to a byte. The last result reuses
+# the first accumulator and the output has more columns than steps.
+if {[sqlite3_limit db SQLITE_LIMIT_COLUMN -1]>=258} {
+  do_test 17.5 {
+    db eval {INSERT INTO f VALUES(100,1,0),(256,7,0)}
+    set terms {}
+    for {set i 1} {$i<=257} {incr i} {
+      lappend terms "count(y) FILTER (WHERE x<$i)"
+    }
+    lappend terms [lindex $terms 0]
+    set sql "SELECT [join $terms ,] FROM f"
+    db eval {PRAGMA column_scan=OFF}
+    set ref [db eval $sql]
+    db eval {PRAGMA column_scan=ON; BEGIN}
+    set first [db eval $sql]
+    set again [db eval $sql]
+    set decision [lindex [colstats] 17]
+    db eval COMMIT
+    list [expr {$first eq $ref && $again eq $ref}] $decision
+  } {1 hit}
+}
 
 # Test both sides of the packed offset limit. Most rows in a lane
 # match every filter. Two filters exclude both extrema of the block.
@@ -1142,7 +1191,7 @@ foreach shared {0 1} {
   db eval "PRAGMA column_scan_shared=$shared"
   foreach col {y z} {
     set terms {}
-    for {set i 1} {$i<=8} {incr i} {
+    for {set i 1} {$i<=10} {incr i} {
       set op [expr {$i%3==0 ? "count" : "sum"}]
       lappend terms "${op}($col) FILTER (WHERE x<$i)"
       if {$i<2} continue

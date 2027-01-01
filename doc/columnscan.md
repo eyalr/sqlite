@@ -242,9 +242,10 @@ row limits and interrupt checks still include blocks skipped by the kernels.
 
 ## Multiple filtered aggregates
 
-Up to eight aggregate steps can share the same scan. Use a separate
-FILTER on each aggregate. For example, prepare this statement once
-and change the four integer bounds on each execution.
+Compatible steps share one scan, including when a statement contains
+more than eight filters. Use a separate FILTER on each aggregate.
+For example, prepare this statement once and change the four integer
+bounds on each execution.
 
 ```sql
 SELECT sum(y)   FILTER (WHERE x < ?1),
@@ -267,11 +268,26 @@ a different argument or an extra expression can prevent recognition.
 All results remain private until every block has succeeded. The builds,
 hits and streams counters count scans, regardless of the number of results.
 
-For each block, first apply the summary to each comparison independently
-when available. Run the remaining terms on the resident data. A block can
-resolve every term, a subset, or none. This works with both layouts and
-with streaming, scalar, AVX2 and AVX-512F execution. Each REAL sum still
-receives the selected values in row order.
+The VDBE counts the aggregate finalizers to size the array of private
+accumulators. Up to eight steps use the existing stack storage. A wider
+query uses one temporary allocation proportional to the number of
+distinct steps. If that fails, SQLite runs the original program. The
+array is released before the first result row. It does not increase the
+retained column cache or change SQLite's statement limits.
+
+For each block, test each comparison against the summary when available.
+Queue unresolved filters eligible for guarded accumulation in batches
+of eight. Flush a full batch immediately and any remainder at the end
+of the block. Other comparisons use their normal kernels on the same
+data. This lets an equality test appear among range filters without
+disabling packing for the other terms. Scalar and AVX2 builds also
+share the decoded inputs across all steps. Each REAL sum receives
+its selected values in row order.
+
+The query stays in a single statement, with one scan of the B-tree on
+a full cache miss. Interrupts are checked between blocks and every 32
+terms within a wide block. The statement's existing output bytecode
+preserves the order of results, including repeated expressions.
 
 ### Guarded integer accumulation
 
@@ -740,11 +756,13 @@ cc -O3 -DNDEBUG -DSQLITE_ENABLE_COLUMN_SCAN -Imodified \
 ./modified-bench layout.db auto 1 filters > auto-filters.csv
 ```
 
-The `filters` mode measures two, four and eight filtered sums over the
-same integer inputs. With `create-layout`, both fit in signed 16 bits.
-Each trial records 128 executions per width. Compare step 1 separately
-from the mean of steps 2 through 128. Check the result hashes against
-stock and confirm one build and 127 hits per width in automatic mode.
+The `filters` mode measures 2, 4, 8, 9, 16, 17 and 32 filtered sums over
+the same integer inputs. With `create-layout`, both fit in signed 16 bits.
+The first threshold changes at each execution. The other thresholds are
+spread across the input range. Each trial records 128 executions per
+width. Compare step 1 separately from the mean of steps 2 through 128.
+Check the result hashes against stock and confirm one build and 127
+hits per width in automatic mode.
 
 Use a new disposable database. The harness uses identical prepared SQL,
 bindings and input data across builds. Compare checksums including REAL

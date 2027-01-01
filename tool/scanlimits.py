@@ -29,9 +29,13 @@ INSERT INTO t SELECT i,i%97,i%32,(i*7919)%32768,
 """
 
 
-def filters(n):
-    fields = (f"sum(y) FILTER(WHERE x<{i*3000})" for i in range(1, n+1))
-    return "SELECT " + ",".join(fields) + " FROM t"
+def filter_terms(n, x="x", y="y"):
+    step = 3000 if n <= 9 else 32768//(n+1)
+    return [f"sum({y}) FILTER(WHERE {x}<{i*step})" for i in range(1, n+1)]
+
+
+def filters(n, x="x", y="y", extra=()):
+    return "SELECT " + ",".join([*filter_terms(n, x, y), *extra]) + " FROM t"
 
 
 QUERY = "SELECT sum(y) FROM t WHERE x<16384"
@@ -47,6 +51,16 @@ CASES = {
     "late_group33": "SELECT edge,sum(y) FROM t GROUP BY edge ORDER BY edge",
     "filters8": filters(8),
     "filters9": filters(9),
+    "shuffled8": filters(8, "shuffled"),
+    "shuffled9": filters(9, "shuffled"),
+    "shuffled17": filters(17, "shuffled"),
+    "shuffled32": filters(32, "shuffled"),
+    "wide17": filters(17, "shuffled", "wide"),
+    "nullable17": filters(17, "shuffled", "n"),
+    "mixed17": filters(15, "shuffled", extra=(
+        "count(y) FILTER(WHERE shuffled=1)", "sum(y) FILTER(WHERE shuffled>=5)")),
+    "last_term": filters(8, extra=("sum(y+1) FILTER(WHERE x<27000)",)),
+    "late_text9": filters(9, "x", "late"),
     "write_unused": "UPDATE t SET other=other+1 WHERE rowid=8;" + QUERY,
     "write_input": "UPDATE t SET y=y+1 WHERE rowid=8;" + QUERY,
 }
