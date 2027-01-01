@@ -2960,7 +2960,7 @@ static void freeTempSpace(BtShared *pBt){
 ** can have no database array. */
 static void btreeInvalidateColumns(Btree *p, Pgno iRoot){
   if( p->db->aDb && p==p->db->aDb[0].pBt ){
-    sqlite3ColumnScanInvalidate(p->db,iRoot);
+    sqlite3ColumnScanInvalidate(p->db,iRoot,0);
   }
 }
 #else
@@ -4840,8 +4840,6 @@ static int btreeCursor(
   pCur->pNext = pBt->pCursor;
   pBt->pCursor = pCur;
   if( wrFlag ){
-    /* Invalidate once per writable cursor, including incremental BLOBs. */
-    btreeInvalidateColumns(p,iTable);
     pCur->curFlags |= BTCF_WriteFlag;
     pCur->curPagerFlags = 0;
     if( pBt->pTmpSpace==0 ) return allocateTempSpace(pBt);

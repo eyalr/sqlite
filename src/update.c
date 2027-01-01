@@ -284,6 +284,39 @@ static void updateFromSelect(
   sqlite3SelectDelete(db, pSelect);
 }
 
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+/*
+** Attach the SET mask to the table cursor, whether it was opened by
+** sqlite3WhereBegin() or sqlite3OpenTableAndIndices(). The mask belongs
+** to this instruction, so trigger subprograms have their own masks.
+*/
+static void updateColumnMask(Parse *pParse, Table *pTab, int iCur, int *aXRef){
+  Vdbe *v = pParse->pVdbe;
+  int addr;
+  int n = pTab->nCol;
+  int nWord = (n+31)/32;
+  for(addr=sqlite3VdbeCurrentAddr(v)-1; addr>=0; addr--){
+    VdbeOp *p = sqlite3VdbeGetOp(v,addr);
+    if( p->opcode==OP_OpenWrite && p->p1==iCur ){
+      u32 *a;
+      int i;
+      if( p->p3!=0 || (Pgno)p->p2!=pTab->tnum || (p->p5 & OPFLAG_P2ISREG)
+       || p->p4type!=P4_INT32 || p->p4.i!=n
+      ) return;
+      a = sqlite3DbMallocZero(pParse->db,(nWord+2)*sizeof(u32));
+      if( a==0 ) return;
+      a[0] = nWord+1;
+      a[1] = n;
+      for(i=0; i<n; i++){
+        if( aXRef[i]>=0 ) a[2+i/32] |= MASKBIT32(i%32);
+      }
+      sqlite3VdbeChangeP4(v,addr,(char*)a,P4_INTARRAY);
+      return;
+    }
+  }
+}
+#endif
+
 /*
 ** Process an UPDATE statement.
 **
@@ -1071,6 +1104,17 @@ void sqlite3Update(
     sqlite3GenerateConstraintChecks(pParse, pTab, aRegIdx, iDataCur, iIdxCur,
         regNewRowid, regOldRowid, chngKey, onError, labelContinue, &bReplace,
         aXRef, 0);
+
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+    /* A delete or a rowid change breaks positional alignment. Generated
+    ** fields may be recomputed and virtual columns change field numbers. */
+    if( (db->flags & SQLITE_ColumnReuse)!=0 && iDb==0 && HasRowid(pTab)
+     && !pUpsert && !chngKey && !bReplace && hasFK<=1
+     && (pTab->tabFlags & TF_HasGenerated)==0
+    ){
+      updateColumnMask(pParse,pTab,iDataCur,aXRef);
+    }
+#endif
 
     /* If REPLACE conflict handling may have been used, or if the PK of the
     ** row is changing, then the GenerateConstraintChecks() above may have

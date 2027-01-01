@@ -159,19 +159,28 @@ static void columnDrop(sqlite3 *db, int i){
   if( i<n ) memmove(p,p+1,(n-i)*sizeof(*p));
 }
 
+/* A shared column uses the same physical field for both inputs.
+** A pair or group summary depends on both fields. */
+static int columnAffected(ColumnProjection *p, Pgno root, const u32 *a){
+  u32 x = p->iX, y = p->iY;
+  if( root<=SCHEMA_ROOT ) return 1;
+  if( p->iRoot!=root ) return 0;
+  if( a==0 || x>=a[1] || y>=a[1] ) return 1;
+  return (a[2+x/32] & MASKBIT32(x%32)) || (a[2+y/32] & MASKBIT32(y%32));
+}
+
 /*
-** Forget all projections of one table, including negative entries and
-** pending admission. A schema write or an unknown root invalidates all
-** entries. No new entries are built during a write transaction.
+** Forget affected projections, including negative entries and pending
+** admission. Only a row-preserving UPDATE supplies a column mask.
+** No new entries are built during a write transaction.
 */
-void sqlite3ColumnScanInvalidate(sqlite3 *db, Pgno iRoot){
+void sqlite3ColumnScanInvalidate(sqlite3 *db, Pgno iRoot, const u32 *a){
   int i;
-  int all = iRoot<=SCHEMA_ROOT;
-  if( all || db->colScan.pending.iRoot==iRoot ){
+  if( columnAffected(&db->colScan.pending,iRoot,a) ){
     db->colScan.pending.iRoot = 0;
   }
   for(i=db->colScan.nEntry-1; i>=0; i--){
-    if( all || db->colScan.a[i].iRoot==iRoot ) columnDrop(db,i);
+    if( columnAffected(&db->colScan.a[i],iRoot,a) ) columnDrop(db,i);
   }
   assert( db->colScan.nEntry || db->colScan.nByte==0 );
 }

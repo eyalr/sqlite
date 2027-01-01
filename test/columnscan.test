@@ -1274,7 +1274,7 @@ foreach shared {0 1} {
 }
 
 # Retain an unrelated table across a local commit in each layout.
-# A writable cursor removes every projection of its own table.
+# Both inputs of the edited table are assigned.
 do_test 22.0 {
   db close
   sqlite3 db :memory:
@@ -1296,7 +1296,7 @@ foreach shared {0 1} {
     set n [lindex [colstats] 4]
     db eval {SELECT sum(y) FROM edit WHERE x<3}
     set both [lindex [colstats] 7]
-    db eval {BEGIN IMMEDIATE; UPDATE edit SET y=y+1; COMMIT}
+    db eval {BEGIN IMMEDIATE; UPDATE edit SET x=x,y=y+1; COMMIT}
     set st [colstats]
     set a [db one {SELECT sum(y) FROM keep WHERE x<3}]
     set how [lindex [colstats] 17]
@@ -1377,4 +1377,124 @@ do_test 22.8 {
   db eval COMMIT
   list $n $left
 } {1 0}
+
+# An UPDATE mask is local to its OpenWrite instruction. Retain separate
+# inputs independently, but discard a pair when either member changes.
+foreach shared {0 1} {
+  do_test 23.1.$shared {
+    db close
+    sqlite3 db :memory:
+    db eval "PRAGMA column_scan_shared=$shared"
+    db eval {
+      PRAGMA column_scan=ON;
+      PRAGMA column_scan_reuse=ON;
+      CREATE TABLE t(id INTEGER PRIMARY KEY,x,y,z UNIQUE);
+      INSERT INTO t VALUES(1,1,10,101),(2,2,20,102),(3,3,30,103);
+      SELECT sum(y) FROM t WHERE x<3;
+    }
+    set n [lindex [colstats] 4]
+    db eval {UPDATE t SET z=z+10 WHERE id=2}
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $a [lindex [colstats] 17] [expr {$n==[lindex [colstats] 4]}]
+  } {30 hit 1}
+  do_test 23.2.$shared {
+    db eval {UPDATE t SET y=y+1 WHERE x<3}
+    set n [lindex [colstats] 7]
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $n $a [lindex [colstats] 17]
+  } [list $shared 32 [lindex {build partial} $shared]]
+  do_test 23.3.$shared {
+    db eval {UPDATE t SET x=6,z=104 WHERE id=1}
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $a [lindex [colstats] 17]
+  } [list 21 [lindex {build partial} $shared]]
+  do_test 23.4.$shared {
+    db eval {UPDATE t SET id=7 WHERE id=2}
+    set n [lindex [colstats] 7]
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $n $a [lindex [colstats] 17]
+  } {0 21 build}
+  do_test 23.5.$shared {
+    db eval {UPDATE OR REPLACE t SET z=112 WHERE id=3}
+    set n [lindex [colstats] 7]
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $n $a [lindex [colstats] 17]
+  } {0 {} build}
+  do_test 23.6.$shared {
+    db eval {
+      BEGIN;
+      SAVEPOINT s;
+      UPDATE t SET z=z+100;
+      UPDATE t SET x=0 WHERE id=1;
+      ROLLBACK TO s;
+      COMMIT;
+    }
+    set a [db one {SELECT sum(y) FROM t WHERE x<3}]
+    list $a [lindex [colstats] 17]
+  } [list {} [lindex {build partial} $shared]]
+}
+ifcapable trigger {
+  do_test 23.7 {
+    db eval {
+      CREATE TRIGGER changed AFTER UPDATE OF z ON t BEGIN
+        UPDATE t SET y=80 WHERE id=new.id;
+      END;
+      SELECT sum(y) FROM t WHERE x<7;
+      UPDATE t SET z=91 WHERE id=1;
+    }
+    set a [db one {SELECT sum(y) FROM t WHERE x<7}]
+    list $a [lindex [colstats] 17]
+  } {110 partial}
+}
+do_test 23.8 {
+  db eval {
+    PRAGMA column_scan_shared=OFF;
+    CREATE TABLE g(k,v,w);
+    INSERT INTO g VALUES(1,10,0),(2,20,0),(2,30,0);
+    SELECT k,sum(v) FROM g GROUP BY k;
+    UPDATE g SET w=w+1;
+  }
+  set a [db eval {SELECT k,sum(v) FROM g GROUP BY k}]
+  set how [lindex [colstats] 17]
+  db eval {UPDATE g SET v=1 WHERE k=2}
+  list $a $how [db eval {SELECT k,sum(v) FROM g GROUP BY k}] \
+      [lindex [colstats] 17]
+} {{1 10 2 50} hit {1 10 2 2} build}
+do_test 23.9 {
+  db eval {
+    UPDATE g SET v='bad';
+    SELECT sum(v) FROM g;
+    UPDATE g SET w=9;
+    SELECT sum(v) FROM g;
+  }
+  set how [lindex [colstats] 17]
+  db eval {UPDATE g SET v=10}
+  list $how [db one {SELECT sum(v) FROM g}] [lindex [colstats] 17]
+} {negative 30 build}
+if {[sqlite3_limit db SQLITE_LIMIT_COLUMN -1]>=66} {
+  do_test 23.10 {
+    set cols {}
+    for {set i 0} {$i<66} {incr i} {lappend cols c$i}
+    db eval "CREATE TABLE wide([join $cols ,])"
+    db eval {
+      INSERT INTO wide(c31,c32,c63,c64,c65) VALUES(2,3,4,5,6);
+      SELECT sum(c64) FROM wide WHERE c31<3;
+      UPDATE wide SET c32=1,c63=7,c65=8;
+    }
+    set a [db one {SELECT sum(c64) FROM wide WHERE c31<3}]
+    set how [lindex [colstats] 17]
+    db eval {UPDATE wide SET c64=99}
+    list $a $how [db one {SELECT sum(c64) FROM wide WHERE c31<3}] \
+        [lindex [colstats] 17]
+  } {5 hit 99 build}
+}
+
+# The table-valued form must expose the complete statistics row.
+ifcapable vtab {
+  do_test 24.1 {
+    set expected [colstats]
+    set actual [db eval {SELECT * FROM pragma_column_scan_stats}]
+    list [llength $actual] [expr {$actual eq $expected}]
+  } {39 1}
+}
 finish_test

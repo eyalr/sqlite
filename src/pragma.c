@@ -2928,7 +2928,11 @@ static int pragmaVtabConnect(
   int i, j;
   char cSep = '(';
   StrAccum acc;
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+  char zBuf[512];  /* The column_scan_stats declaration takes 504 bytes */
+#else
   char zBuf[200];
+#endif
 
   UNUSED_PARAMETER(argc);
   UNUSED_PARAMETER(argv);

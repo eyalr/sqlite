@@ -4564,6 +4564,8 @@ case OP_SetCookie: {
 ** sequence of that index b-tree. Otherwise, if P4 is an integer
 ** value, then the table being opened must be a [table b-tree] with a
 ** number of columns no less than the value of P4.
+** With SQLITE_ENABLE_COLUMN_SCAN an UPDATE may instead supply a
+** P4_INTARRAY containing the column count followed by a write mask.
 **
 ** Allowed P5 bits:
 ** <ul>
@@ -4648,6 +4650,15 @@ case OP_OpenWrite:
       ** before reaching this instruction. */
       assert( p2>=2 );
     }
+#ifdef SQLITE_ENABLE_COLUMN_SCAN
+    /* All main table writes through a cursor, including incremental
+    ** BLOB writes, open it here. Other writable cursors are transient. */
+    if( iDb==0 ){
+      const u32 *a = pOp->p4type==P4_INTARRAY ? pOp->p4.ai : 0;
+      if( a ) nField = a[1];
+      sqlite3ColumnScanInvalidate(db,p2,a);
+    }
+#endif
   }else{
     wrFlag = 0;
     assert( (pOp->p5 & OPFLAG_P2ISREG)==0 );

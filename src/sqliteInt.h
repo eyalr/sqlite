@@ -1987,8 +1987,8 @@ struct sqlite3 {
 # define SQLITE_ColumnShare   HI(0x00400) /* Cache individual columns */
 # define SQLITE_ColumnAuto    HI(0x00800) /* Choose the retained layout */
 # define SQLITE_ColumnCost    HI(0x01000) /* Legacy setting, no effect */
-void sqlite3ColumnScanInvalidate(sqlite3*, Pgno);
-# define sqlite3ColumnScanClear(db) sqlite3ColumnScanInvalidate(db,0)
+void sqlite3ColumnScanInvalidate(sqlite3*, Pgno, const u32*);
+# define sqlite3ColumnScanClear(db) sqlite3ColumnScanInvalidate(db,0,0)
 #endif
 
 /* Flags used only if debugging */

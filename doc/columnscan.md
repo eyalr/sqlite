@@ -506,26 +506,37 @@ continues to see its own snapshot.
 
 ### Local writes with reuse enabled
 
-V20 can keep a projection of one table while this connection writes
-another. For example, on a connection that already enabled column scans
-and reuse, the second SELECT can reuse both columns of readings.
+With `column_scan_reuse` enabled, a local commit can keep columns from
+other tables. V21 also keeps unaffected columns of the updated table.
+Enable reuse before preparing the UPDATE. For example, the second SELECT
+can use both retained inputs even if the update rewrites every record.
 
 ```sql
+PRAGMA column_scan=ON;
+PRAGMA column_scan_reuse=ON;
 SELECT sum(y) FROM readings WHERE x < 100;
-BEGIN IMMEDIATE;
-INSERT INTO events(message) VALUES('sampled');
-COMMIT;
+UPDATE readings SET reviewed=1 WHERE reviewed=0;
 SELECT sum(y) FROM readings WHERE x < 200;
+PRAGMA column_scan_stats;
 ```
 
-Opening a writable cursor on a main table discards every entry for that
-table, including negative results and pending admission. This covers
-triggers, cascading actions and writable incremental BLOBs. Even a write
-that matches no rows or changes only an unprojected column can discard
-the table. A whole-table DELETE also invalidates the table when SQLite
-clears its B-tree without opening a cursor. Scans during a main write
-transaction use ordinary SQLite. Rolling back to a savepoint does not
-restore entries.
+For an ordinary rowid UPDATE that preserves row positions, the compiler
+records the SET columns in a bit mask on the table's OpenWrite instruction.
+Opening the cursor discards each cache entry that uses a marked column.
+This includes negative results and pending admission. A pair or group
+summary depends on both fields. With shared columns, changing only y
+can leave x available for a partial fill. Each trigger or cascading
+action uses its own write cursors. Even an assignment of a column to
+itself or a write that matches no rows can invalidate that column.
+
+Without a mask, opening a main table for writing discards all its
+entries. This includes inserts, UPSERT, deletes, rowid changes, possible
+replacement of another row, updates of tables with generated columns,
+updates requiring a separate delete for foreign keys and writable
+incremental BLOBs. A whole-table DELETE also invalidates the table when
+SQLite clears its B-tree without opening a cursor. Scans during a main
+write transaction use ordinary SQLite. Rolling back to a savepoint
+does not restore discarded entries.
 
 Writing the main schema, dropping a B-tree, replacing or closing the
 main database, writing raw main pages through `sqlite_dbpage`, a full
@@ -546,6 +557,13 @@ both explicit SIMD kernels or `SQLITE_COLUMN_SCAN_NO_AVX512` to omit just
 the 512-bit kernels. Compiler auto-vectorization is independent.
 
 Prepare a fresh `PRAGMA column_scan_stats` to snapshot the connection.
+With virtual tables enabled, the following query can also report the
+latest decision and cumulative counters.
+
+```sql
+SELECT decision, builds, hits, partial_hits, entries, bytes
+FROM pragma_column_scan_stats;
+```
 
 | Column | Meaning |
 | --- | --- |
